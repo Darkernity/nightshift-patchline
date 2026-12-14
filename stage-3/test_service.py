@@ -109,10 +109,12 @@ class ExposureServiceTest(unittest.TestCase):
         self.assertEqual(status, 204, f"reset failed: {status} {body!r}")
         self.assertEqual(raw, b"")
 
-    def release(self, package, ver, day, key=None, token=None, ecosystem=None):
+    def release(self, package, ver, day, key=None, token=None, ecosystem=None, requires=None):
         body = {"package": package, "version": ver, "day": day}
         if ecosystem is not None:
             body["ecosystem"] = ecosystem
+        if requires is not None:
+            body["requires"] = requires
         return self.client.req(
             "POST",
             "/releases",
@@ -344,7 +346,7 @@ class ExposureServiceTest(unittest.TestCase):
         self.assertEqual(st, 201)
         self.assertEqual(
             body["release"],
-            {"ecosystem": "plain", "package": "libz", "version": "1.0.0", "day": 10},
+            {"ecosystem": "plain", "package": "libz", "version": "1.0.0", "day": 10, "requires": []},
         )
         # Reusing day=10 key with different body on stale day=10 returns 409 idempotency_key_reuse, not stale_time.
         st, body, _, _ = self.release("libz", "1.2.0", 10, key="rel-day10")
@@ -962,7 +964,15 @@ class ExposureServiceTest(unittest.TestCase):
             self.assertEqual(st, 201, f"unexpected status/body: {st} {body!r}")
             self.assertEqual(
                 body,
-                {"release": {"ecosystem": "plain", "package": "libz", "version": "1.0.0", "day": 1}},
+                {
+                    "release": {
+                        "ecosystem": "plain",
+                        "package": "libz",
+                        "version": "1.0.0",
+                        "day": 1,
+                        "requires": [],
+                    }
+                },
             )
 
         # 20 concurrent distinct releases on the same day must all succeed with 201.
@@ -1174,7 +1184,16 @@ class ExposureServiceTest(unittest.TestCase):
 
         st, body, _, _ = self.release("libz", "1.4.0-alpha+b1", 0, ecosystem="wren")
         self.assertEqual(st, 201)
-        self.assertEqual(body["release"], {"ecosystem": "wren", "package": "libz", "version": "1.4.0-alpha+b1", "day": 0})
+        self.assertEqual(
+            body["release"],
+            {
+                "ecosystem": "wren",
+                "package": "libz",
+                "version": "1.4.0-alpha+b1",
+                "day": 0,
+                "requires": [],
+            },
+        )
         # Alias release in wren (different build metadata) -> 409 already_released.
         st, body, _, _ = self.release("libz", "1.4.0-alpha+b2", 0, ecosystem="wren")
         self.assertError(st, body, 409, "already_released")
@@ -1589,6 +1608,364 @@ class ExposureServiceTest(unittest.TestCase):
             self.assertIn(tid, html, f"missing data-testid {tid!r} in /dashboard")
         for eco in ("plain", "wren", "heron", "crane"):
             self.assertIn(eco, html)
+
+    def test_release_requires_and_exposure_via(self):
+        # Release packages with dependency graph: api -> mid -> libz, worker -> mid, a <-> b (pure cycle).
+        st, body, _, _ = self.release("libz", "1.0.0", 0, ecosystem="wren")
+        self.assertEqual(st, 201)
+        self.assertEqual(body["release"]["requires"], [])
+
+        mid_reqs = [{"package": "libz", "range": {"introduced": "1.0.0", "fixed": "2.0.0"}}]
+        st, body, _, _ = self.release("mid", "1.0.0", 0, ecosystem="wren", requires=mid_reqs)
+        self.assertEqual(st, 201)
+        self.assertEqual(body["release"]["requires"], mid_reqs)
+
+        self.assertEqual(
+            self.release(
+                "api",
+                "1.0.0+rel",
+                0,
+                ecosystem="wren",
+                requires=[{"package": "mid", "range": {"introduced": "1.0.0", "fixed": "2.0.0"}}],
+            )[0],
+            201,
+        )
+        self.assertEqual(
+            self.release(
+                "worker",
+                "1.0.0",
+                0,
+                ecosystem="wren",
+                requires=[{"package": "mid", "range": {"introduced": "2.0.0", "fixed": "3.0.0"}}],
+            )[0],
+            201,
+        )
+        # Pure cycle a <-> b in plain
+        self.assertEqual(
+            self.release("pkg-a", "1.0.0", 0, requires=[{"package": "pkg-b", "range": {"introduced": None, "fixed": None}}])[0],
+            201,
+        )
+        self.assertEqual(
+            self.release("pkg-b", "1.0.0", 0, requires=[{"package": "pkg-a", "range": {"introduced": None, "fixed": None}}])[0],
+            201,
+        )
+        # Same name 'libz' in crane stays independent and top-level
+        self.assertEqual(self.release("libz", "1.0", 0, ecosystem="crane")[0], 201)
+
+        # Advisories on wren libz, plain pkg-a, crane libz.
+        self.assertEqual(
+            self.advisory("A-wlib", "libz", [{"introduced": None, "fixed": None}], 80, 100, 1, ecosystem="wren")[0],
+            201,
+        )
+        self.assertEqual(
+            self.advisory("A-cyc", "pkg-a", [{"introduced": None, "fixed": None}], 70, 100, 1)[0],
+            201,
+        )
+        self.assertEqual(
+            self.advisory("A-clib", "libz", [{"introduced": None, "fixed": None}], 60, 100, 1, ecosystem="crane")[0],
+            201,
+        )
+
+        # Scan d1 using alias '1.0.0+scan' for wren api; worker's range on mid FAILS (1.0.0 not in [2,3)), yet edge still counts!
+        self.assertEqual(
+            self.scan(
+                "d1",
+                2,
+                [
+                    {"ecosystem": "wren", "package": "api", "version": "1.0.0+scan"},
+                    {"ecosystem": "wren", "package": "worker", "version": "1.0.0"},
+                    {"ecosystem": "wren", "package": "mid", "version": "1.0.0"},
+                    {"ecosystem": "wren", "package": "libz", "version": "1.0.0"},
+                    {"ecosystem": "crane", "package": "libz", "version": "1.0"},
+                    {"package": "pkg-a", "version": "1.0.0"},
+                    {"package": "pkg-b", "version": "1.0.0"},
+                ],
+            )[0],
+            200,
+        )
+        st, body, _, _ = self.client.req("GET", "/exposures?deployment_id=d1", token=self.ops)
+        self.assertEqual(st, 200)
+        by_aid = {e["advisory_id"]: e for e in body["exposures"]}
+        self.assertEqual(by_aid["A-wlib"]["via"], ["api", "worker"])
+        self.assertEqual(by_aid["A-cyc"]["via"], [])
+        self.assertEqual(by_aid["A-clib"]["via"], ["libz"])
+
+    def test_dependency_compatible_plans_coupled_and_rules_3_4(self):
+        # Exact spec coupled-upgrade scenario:
+        # d1 runs libz 1.0.0, api 1.0.0 (req libz < 1.1.0), worker 1.0.0 (req libz < 1.1.0).
+        # Advisory on libz < 1.1.0.
+        # Releases: libz 1.1.0, libz 2.0.0; api 2.0.0 (req libz >= 1.1.0); worker 2.0.0 (req libz [1.1.0, 2.0.0)).
+        for ver in ("1.0.0", "1.1.0", "2.0.0"):
+            self.assertEqual(self.release("libz", ver, 0)[0], 201)
+        self.assertEqual(
+            self.release("api", "1.0.0", 0, requires=[{"package": "libz", "range": {"introduced": None, "fixed": "1.1.0"}}])[0],
+            201,
+        )
+        self.assertEqual(
+            self.release("api", "2.0.0", 0, requires=[{"package": "libz", "range": {"introduced": "1.1.0", "fixed": None}}])[0],
+            201,
+        )
+        self.assertEqual(
+            self.release("worker", "1.0.0", 0, requires=[{"package": "libz", "range": {"introduced": None, "fixed": "1.1.0"}}])[0],
+            201,
+        )
+        self.assertEqual(
+            self.release("worker", "2.0.0", 0, requires=[{"package": "libz", "range": {"introduced": "1.1.0", "fixed": "2.0.0"}}])[0],
+            201,
+        )
+        self.assertEqual(
+            self.advisory("A-libz", "libz", [{"introduced": None, "fixed": "1.1.0"}], 90, 500, 0)[0],
+            201,
+        )
+        self.assertEqual(
+            self.scan(
+                "d1",
+                0,
+                [
+                    {"package": "libz", "version": "1.0.0"},
+                    {"package": "api", "version": "1.0.0"},
+                    {"package": "worker", "version": "1.0.0"},
+                ],
+            )[0],
+            200,
+        )
+
+        # Day 3 (d1 window [0, 3]) with slots=2: no compatible set fits -> must be empty!
+        st, body, _, _ = self.client.req(
+            "POST", "/plans", token=self.ops, body={"day": 3, "slots": 2}, key=self.next_key("p-c2")
+        )
+        self.assertEqual(st, 201)
+        self.assertEqual(body["plan"]["upgrades"], [])
+
+        # Day 7 (7%7==0, d1 window [0, 3]) with slots=3: must upgrade api->2.0.0, worker->2.0.0, libz->1.1.0 (NOT 2.0.0!).
+        st, body, _, _ = self.client.req(
+            "POST", "/plans", token=self.ops, body={"day": 7, "slots": 3}, key=self.next_key("p-c3")
+        )
+        self.assertEqual(st, 201)
+        got = {(u["deployment_id"], u["ecosystem"], u["package"]): u["version"] for u in body["plan"]["upgrades"]}
+        self.assertEqual(
+            got,
+            {
+                ("d1", "plain", "api"): "2.0.0",
+                ("d1", "plain", "worker"): "2.0.0",
+                ("d1", "plain", "libz"): "1.1.0",
+            },
+        )
+
+        # Uninstalled required package: app 2.0.0 requires 'uninstalled' (not installed on d3) -> CANNOT upgrade to app 2.0.0!
+        self.assertEqual(self.release("app", "1.0.0", 8)[0], 201)
+        self.assertEqual(
+            self.release(
+                "app",
+                "2.0.0",
+                8,
+                requires=[{"package": "uninstalled", "range": {"introduced": "1.0.0", "fixed": None}}],
+            )[0],
+            201,
+        )
+        self.assertEqual(
+            self.advisory("A-app", "app", [{"introduced": "1.0.0", "fixed": "2.0.0"}], 95, 500, 8)[0],
+            201,
+        )
+        self.assertEqual(self.scan("d3", 8, [{"package": "app", "version": "1.0.0"}])[0], 200)
+        # Day 9 (9%7==2, d3 window [0, 2, 5]; d1 not in window): app 2.0.0 is invalid because 'uninstalled' is not run!
+        st, body, _, _ = self.client.req(
+            "POST", "/plans", token=self.ops, body={"day": 9, "slots": 5}, key=self.next_key("p-uninst")
+        )
+        self.assertEqual(st, 201)
+        self.assertEqual(body["plan"]["upgrades"], [])
+
+    def test_as_of_reading_the_past(self):
+        # Day 0: releases only (d1 has NOT been scanned yet).
+        self.assertEqual(self.release("libz", "1.0.0", 0)[0], 201)
+        self.assertEqual(self.release("libz", "1.1.0", 0)[0], 201)
+        self.assertEqual(
+            self.release("app", "1.0.0", 0, requires=[{"package": "libz", "range": {"introduced": "1.0.0", "fixed": "2.0.0"}}])[0],
+            201,
+        )
+        # Day 2: scan d1 (app + libz 1.0.0) and publish advisory A1 (sev=90 -> fix_by=9).
+        self.assertEqual(
+            self.scan("d1", 2, [{"package": "app", "version": "1.0.0"}, {"package": "libz", "version": "1.0.0"}])[0],
+            200,
+        )
+        self.assertEqual(
+            self.advisory("A1", "libz", [{"introduced": "1.0.0", "fixed": "1.1.0"}], 90, 200, 2)[0],
+            201,
+        )
+        # Day 4: two changes on the same day -> end of day 4 has criticality=5, windows=[1, 4].
+        self.assertEqual(
+            self.client.req(
+                "POST", "/deployments/d1/changes", token=self.ops, body={"day": 4, "criticality": 4}, key=self.next_key("c4a")
+            )[0],
+            200,
+        )
+        self.assertEqual(
+            self.client.req(
+                "POST",
+                "/deployments/d1/changes",
+                token=self.ops,
+                body={"day": 4, "criticality": 5, "windows": [1, 4]},
+                key=self.next_key("c4b"),
+            )[0],
+            200,
+        )
+        # Day 6: flag A1 exploited.
+        self.assertEqual(
+            self.client.req(
+                "POST", "/advisories/A1/exploited", token=self.feed, body={"day": 6}, key=self.next_key("e6")
+            )[0],
+            200,
+        )
+        # Day 10: A1 is overdue (10 > fix_by=9) AND exploited -> then on day 10 scan upgrades libz to 1.1.0 and drops app (closes A1 at end of day 10!).
+        self.assertEqual(self.scan("d1", 10, [{"package": "libz", "version": "1.1.0"}])[0], 200)
+        # Day 12: downgrade back to libz 1.0.0 -> reopens A1 with opened_day=12, fix_by=19, via=["libz"]!
+        self.assertEqual(self.scan("d1", 12, [{"package": "libz", "version": "1.0.0"}])[0], 200)
+
+        # Day 0: before first scan.
+        st, body, _, _ = self.client.req("GET", "/deployments/d1?as_of=0", token=self.ops)
+        self.assertEqual(st, 200)
+        self.assertIsNone(body["deployment"]["last_scan_day"])
+        self.assertEqual(body["deployment"]["packages"], [])
+        self.assertEqual(body["deployment"]["criticality"], 3)
+        st, body, _, _ = self.client.req("GET", "/summary?as_of=0", token=self.ops)
+        self.assertEqual(body, {"day": 0, "open_exposures": 0, "overdue": 0, "exploited_open": 0, "risk": 0})
+
+        # Day 2: open=1, crit=3, not exploited, not overdue, via=["app"].
+        st, body, _, _ = self.client.req("GET", "/summary?as_of=2", token=self.ops)
+        self.assertEqual(body, {"day": 2, "open_exposures": 1, "overdue": 0, "exploited_open": 0, "risk": 270})
+        st, body, _, _ = self.client.req("GET", "/exposures?as_of=2", token=self.t1)
+        self.assertEqual(st, 200)
+        self.assertEqual(len(body["exposures"]), 1)
+        self.assertEqual(body["exposures"][0]["via"], ["app"])
+        self.assertFalse(body["exposures"][0]["exploited"])
+
+        # Day 4: end-of-day crit=5, windows=[1, 4], risk = 5 * 90 = 450.
+        st, body, _, _ = self.client.req("GET", "/deployments/d1?as_of=4", token=self.ops)
+        self.assertEqual(body["deployment"]["criticality"], 5)
+        self.assertEqual(body["deployment"]["windows"], [1, 4])
+        st, body, _, _ = self.client.req("GET", "/summary?as_of=4", token=self.ops)
+        self.assertEqual(body, {"day": 4, "open_exposures": 1, "overdue": 0, "exploited_open": 0, "risk": 450})
+
+        # Day 9 (fix_by=9, NOT overdue yet, exploited=True): risk = 5 * 90 * 10 = 4500.
+        st, body, _, _ = self.client.req("GET", "/summary?as_of=9", token=self.ops)
+        self.assertEqual(body, {"day": 9, "open_exposures": 1, "overdue": 0, "exploited_open": 1, "risk": 4500})
+
+        # Day 10: scan closed A1 at end of day 10 -> 0 open exposures!
+        st, body, _, _ = self.client.req("GET", "/summary?as_of=10", token=self.ops)
+        self.assertEqual(body, {"day": 10, "open_exposures": 0, "overdue": 0, "exploited_open": 0, "risk": 0})
+        st, body, _, _ = self.client.req("GET", "/exposures?as_of=10", token=self.ops)
+        self.assertEqual(body, {"exposures": [], "has_more": False})
+
+        # Day 12: reopened A1 with opened_day=12, fix_by=19, via=["libz"].
+        st, body, _, _ = self.client.req("GET", "/exposures?as_of=12", token=self.ops)
+        self.assertEqual(len(body["exposures"]), 1)
+        exp12 = body["exposures"][0]
+        self.assertEqual(exp12["opened_day"], 12)
+        self.assertEqual(exp12["fix_by"], 19)
+        self.assertEqual(exp12["via"], ["libz"])
+        self.assertTrue(exp12["exploited"])
+        self.assertFalse(exp12["overdue"])
+
+        # Invalid as_of values -> 422.
+        for bad in ("-1", "13", "abc", ""):
+            for path in (f"/summary?as_of={bad}", f"/exposures?as_of={bad}", f"/deployments/d1?as_of={bad}"):
+                st, body, _, _ = self.client.req("GET", path, token=self.ops)
+                self.assertError(st, body, 422, "validation_failed")
+        # Team reading another team's deployment with as_of -> 404.
+        st, body, _, _ = self.client.req("GET", "/deployments/d3?as_of=2", token=self.t1)
+        self.assertError(st, body, 404, "not_found")
+
+    def test_stage2_export_import_upgrade_and_as_of_cutoff(self):
+        import hashlib
+
+        def enc(v):
+            return json.dumps(v, separators=(",", ":"), sort_keys=True, allow_nan=False)
+
+        seed = {
+            "teams": [{"team_id": "t1", "token": "s2-t1"}],
+            "deployments": [
+                {"deployment_id": "d1", "team_id": "t1", "criticality": 3, "windows": [0, 3]}
+            ],
+            "feed_token": "s2-feed",
+            "scanner_token": "s2-scan",
+            "ops_token": "s2-ops",
+        }
+        rel_body = {"ecosystem": "heron", "package": "libz", "version": "2.0", "day": 5}
+        rel_reply = enc({"release": {"ecosystem": "heron", "package": "libz", "version": "2.0", "day": 5}})
+        adv_body = {
+            "advisory_id": "A1",
+            "ecosystem": "heron",
+            "package": "libz",
+            "ranges": [{"introduced": "2.0", "fixed": "2.1"}],
+            "severity": 80,
+            "likelihood": 100,
+            "day": 8,
+        }
+        adv_reply = enc(
+            {
+                "advisory": {
+                    "advisory_id": "A1",
+                    "ecosystem": "heron",
+                    "package": "libz",
+                    "ranges": [{"introduced": "2.0", "fixed": "2.1"}],
+                    "severity": 80,
+                    "likelihood": 100,
+                    "published_day": 8,
+                    "exploited_day": None,
+                }
+            }
+        )
+        scan_body = {"day": 10, "packages": [{"ecosystem": "heron", "package": "libz", "version": "2.0.0"}]}
+        scan_reply = enc(
+            {
+                "deployment": {
+                    "deployment_id": "d1",
+                    "team_id": "t1",
+                    "criticality": 3,
+                    "windows": [0, 3],
+                    "packages": [{"ecosystem": "heron", "package": "libz", "version": "2.0.0"}],
+                    "last_scan_day": 10,
+                }
+            }
+        )
+        events = [
+            ["", "", "reset", "", enc(seed), 204, ""],
+            ["feed", "s2-rel1", "releases", "", enc(rel_body), 201, rel_reply],
+            ["feed", "s2-adv1", "advisories", "", enc(adv_body), 201, adv_reply],
+            ["scanner", "s2-scan1", "scans", "d1", enc(scan_body), 200, scan_reply],
+        ]
+        doc = {
+            "format": "exposure-2",
+            "sha256": hashlib.sha256(enc(events).encode("utf-8")).hexdigest(),
+            "events": events,
+        }
+        st, body, _, _ = self.client.req("POST", "/_test/import", body=doc)
+        self.assertEqual(st, 204, f"Stage 2 import failed: {st} {body!r}")
+
+        # Exact Stage 2 receipt replay (has ecosystem, does NOT have requires).
+        st, body, _, _ = self.client.req(
+            "POST", "/releases", token="s2-feed", body=rel_body, key="s2-rel1"
+        )
+        self.assertEqual(st, 201)
+        self.assertEqual(body, {"release": {"ecosystem": "heron", "package": "libz", "version": "2.0", "day": 5}})
+        self.assertNotIn("requires", body["release"])
+
+        # as_of cutoff: imported highest day is 10 -> as_of=10 OK, as_of=9 -> 422!
+        for path in ("/summary?as_of=10", "/exposures?as_of=10", "/deployments/d1?as_of=10"):
+            st, _, _, _ = self.client.req("GET", path, token="s2-ops")
+            self.assertEqual(st, 200)
+        for path in ("/summary?as_of=9", "/exposures?as_of=9", "/deployments/d1?as_of=9"):
+            st, body, _, _ = self.client.req("GET", path, token="s2-ops")
+            self.assertError(st, body, 422, "validation_failed")
+
+        # Advance to day 15 -> as_of=10..15 work, as_of=9 STILL 422!
+        st, body, _, _ = self.release("libz", "2.1", 15, token="s2-feed", ecosystem="heron")
+        self.assertEqual(st, 201)
+        self.assertEqual(body["release"]["requires"], [])
+        st, _, _, _ = self.client.req("GET", "/summary?as_of=12", token="s2-ops")
+        self.assertEqual(st, 200)
+        st, body, _, _ = self.client.req("GET", "/summary?as_of=9", token="s2-ops")
+        self.assertError(st, body, 422, "validation_failed")
 
 
 if __name__ == "__main__":
