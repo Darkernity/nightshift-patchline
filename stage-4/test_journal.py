@@ -101,6 +101,74 @@ class JournalTests(unittest.TestCase):
         self.reset()
         self.call("/summary?as_of=0")
 
+    def test_old_scans_and_knowledge_respect_distinct_import_cutoffs(self):
+        release = {"package": "pkg", "version": "1.0.0", "day": 20}
+        reply = {"release": {**release, "ecosystem": "plain", "requires": []}}
+        refused = {"error": {"code": "stale_time", "message": "stale time"}}
+        old_scan = {"day": 19, "packages": []}
+        rows = [["", "", "reset", "", encode(self.seed), 204, ""],
+                ["feed", "r", "releases", "", encode(release), 201, encode(reply)],
+                ["scanner", "late", "scans", "A", encode(old_scan), 409, encode(refused)]]
+        doc = {"format": "exposure-3", "floor": 2, "events": rows,
+               "sha256": snapshot_digest(encode(rows), 2)}
+        self.call("/_test/import", doc, want=204)
+        self.call("/deployments/A/changes", {"day": 21, "windows": [1]}, key="c")
+        self.call("/_test/import", self.call("/_test/export"), want=204)
+        self.restart()
+        for key in ("late", "new"):
+            self.assertEqual(self.call("/deployments/A/scans", old_scan, "scanner", key, 409), refused)
+        self.call("/deployments/A/scans", {**old_scan, "day": 20}, "scanner", "on-floor")
+        self.call("/summary?as_of=1&known=20", want=422)
+        self.call("/summary?as_of=2&known=19", want=422)
+        self.call("/summary?as_of=2&known=20")
+        self.call("/exposures?known=20", want=422)
+        self.call("/summary?as_of=21&known=20", want=422)
+        self.call("/exposures?as_of=20&known=22", want=422)
+        self.assertEqual(self.call("/summary")["day"], 21)
+
+    def test_late_gap_reopens_exposure_and_preserves_prior_knowledge(self):
+        self.release("1.0.0")
+        self.call("/advisories", {"package": "pkg", "advisory_id": "a", "severity": 90,
+                                  "ranges": [{"introduced": None, "fixed": None}],
+                                  "likelihood": 0, "day": 1}, "feed", "publish", 201)
+        packages = [{"package": "pkg", "version": "1.0.0"}]
+        for day in (1, 10):
+            self.call("/deployments/A/scans", {"day": day, "packages": packages}, "scanner", str(day))
+        self.call("/advisories/a/exploited", {"day": 20, "since": 8}, "feed", "flag")
+        self.call("/deployments/A/scans", {"day": 5, "packages": []}, "scanner", "too-old", 409)
+        self.call("/deployments/A/scans", {"day": 6, "packages": []}, "scanner", "late")
+        self.call("/advisories/a/amendments", {"day": 21, "severity": 69}, "feed", "amend")
+        self.call("/_test/import", self.call("/_test/export"), want=204)
+        self.restart()
+        self.assertEqual(self.call("/summary?as_of=12&known=12")["risk"], 450)
+        self.assertEqual(self.call("/summary?as_of=12")["risk"], 900)
+        self.assertEqual(self.call("/summary?as_of=8")["open_exposures"], 0)
+        self.assertEqual(self.call("/summary?as_of=8&known=19")["open_exposures"], 1)
+        self.assertEqual(self.call("/deployments/A")["deployment"]["last_scan_day"], 10)
+        current = self.call("/exposures")["exposures"][0]
+        self.assertEqual((current["opened_day"], current["fix_by"]), (10, 100))
+        self.assertEqual(self.call("/exposures?as_of=12")["exposures"][0]["fix_by"], 17)
+        self.assertEqual(self.call("/exposures?as_of=12&known=19")["exposures"][0]["fix_by"], 8)
+
+    def test_failed_installation_and_expired_acceptance_restore_plan_eligibility(self):
+        for v in ("1.0.0", "2.0.0"):
+            self.release(v)
+        self.call("/advisories", {"package": "pkg", "advisory_id": "a", "severity": 90,
+                                  "ranges": [{"introduced": None, "fixed": "2.0.0"}],
+                                  "likelihood": 0, "day": 0}, "feed", "publish", 201)
+        self.call("/deployments/A/scans",
+                  {"day": 0, "packages": [{"package": "pkg", "version": "1.0.0"}]}, "scanner", "s")
+        for i, until in enumerate((14, 7)):
+            self.call("/acceptances", {"deployment_id": "A", "advisory_id": "a",
+                                       "day": 0, "until": until}, "T", str(i), 201)
+        for day in (7, 14, 21, 28):
+            p = self.call("/plans", {"day": day, "slots": 1}, key=str(day), want=201)
+            self.assertEqual(len(p["plan"]["upgrades"]), int(day > 14))
+            entry = self.call("/exposures")["exposures"][0]
+            self.assertEqual(entry["accepted_until"], 14 if day <= 14 else None)
+            self.assertEqual(entry["overdue"], day > 14)
+            self.assertEqual(self.call("/summary")["risk"], 450 if day > 14 else 0)
+
     def test_pagination_errors_precede_historical_day(self):
         for bad in ("limit=0", "after=missing-slash"):
             expected = self.call("/exposures?" + bad, want=422)
@@ -150,7 +218,8 @@ class JournalTests(unittest.TestCase):
         corrupt = self.call("/_test/export")
         corrupt["events"][-1][-1] = "{}"
         self.call("/_test/import", corrupt, want=422)
-        corrupt["sha256"] = snapshot_digest(encode(corrupt["events"]), corrupt["floor"])
+        corrupt["sha256"] = snapshot_digest(encode(corrupt["events"]), corrupt["floor"],
+                                            corrupt["known_floor"], corrupt["prefix"])
         self.call("/_test/import", corrupt, want=422)
         self.restart()
         self.assertEqual(before, self.call("/_test/export"))
