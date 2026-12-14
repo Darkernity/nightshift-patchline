@@ -368,7 +368,8 @@ def _apply_scans(s, ident, body):
             for advisory_id in package_index.get(package_key, ()):
                 advisory = advisories[advisory_id]
                 holds = (
-                    version_text is not None
+                    advisory.get("withdrawn_day") is None
+                    and version_text is not None
                     and contains(advisory, version_text)
                 )
                 key = (ident, advisory_id)

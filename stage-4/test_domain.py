@@ -2373,6 +2373,53 @@ class DomainTests(unittest.TestCase):
         self.assertEqual(dep["packages"][0]["version"], "1.1.0")
 
 
+    def test_withdrawn_advisory_does_not_open_on_later_scan(self):
+        self.release("p", "1.0.0", 0)
+        self.release("q", "1.0.0", 0)
+        self.apply_action("advisories", None, {
+            "advisory_id": "X", "package": "p",
+            "ranges": [{"introduced": None, "fixed": None}],
+            "severity": 75, "likelihood": 10, "day": 0,
+        })
+        self.apply_action("withdrawal", "X", {"day": 1})
+        self.apply_action("scans", "d1", {
+            "day": 2,
+            "packages": [{"package": "p", "version": "1.0.0"}],
+        })
+        self.assertEqual(self.s["open"], {})
+        self.assertEqual(domain.summary(self.s)["open_exposures"], 0)
+        for day in (0, 1, 2, 3):
+            view = domain.at(self.s, day)
+            self.assertEqual(
+                domain.exposures(view, None, {})["exposures"], [], day)
+            self.assertEqual(domain.summary(view)["open_exposures"], 0, day)
+        # Withdrawal removes an open exposure and a later scan does not reopen it.
+        self.apply_action("advisories", None, {
+            "advisory_id": "Y", "package": "q",
+            "ranges": [{"introduced": None, "fixed": None}],
+            "severity": 75, "likelihood": 10, "day": 3,
+        })
+        self.apply_action("scans", "d2", {
+            "day": 3,
+            "packages": [{"package": "q", "version": "1.0.0"}],
+        })
+        self.assertIn(("d2", "Y"), self.s["open"])
+        self.apply_action("withdrawal", "Y", {"day": 4})
+        self.assertNotIn(("d2", "Y"), self.s["open"])
+        self.apply_action("scans", "d2", {
+            "day": 5,
+            "packages": [{"package": "q", "version": "1.0.0"}],
+        })
+        self.assertNotIn(("d2", "Y"), self.s["open"])
+        self.assertEqual(len(domain.exposures(
+            domain.at(self.s, 3), "t2", {})["exposures"]), 1)
+        self.assertEqual(domain.exposures(
+            domain.at(self.s, 4), "t2", {}), {"exposures": [], "has_more": False})
+        self.assertEqual(domain.exposures(
+            domain.at(self.s, 5), "t2", {}), {"exposures": [], "has_more": False})
+        self.assertEqual(domain.summary(self.s)["open_exposures"], 0)
+
+
 
 if __name__ == "__main__":
     unittest.main()
