@@ -35,7 +35,8 @@ def failure(exc):
 
 # A role is a permanent caller identity. Tokens may change without moving keys.
 WRITERS = {"tokens": "ops", "releases": "feed", "advisories": "feed",
-           "exploited": "feed", "scans": "scanner", "changes": "ops", "plans": "ops"}
+           "exploited": "feed", "scans": "scanner", "changes": "ops", "plans": "ops",
+           "yanks": "feed", "freezes": ("ops", "team")}
 READERS = {"deployment": ("team", "ops"), "advisory": ("ops",),
            "exposures": ("team", "ops"), "summary": ("ops",)}
 ROUTES = [
@@ -49,7 +50,7 @@ ROUTES = [
 
 def route(method, path):
     name = path[1:]
-    if method == "POST" and name in ("tokens", "advisories", "releases", "plans"):
+    if method == "POST" and name in ("tokens", "advisories", "releases", "plans", "yanks", "freezes"):
         return name, ""
     if method == "GET" and name in ("exposures", "summary"):
         return name, ""
@@ -78,7 +79,8 @@ def initial(seed=None):
                        for d in seed["deployments"]}
     return {"day": 0, "callers": callers, "active": {v: k for k, v in callers.items()},
             "used": set(callers.values()), "deployments": deployments,
-            "releases": {}, "advisories": {}, "open": {}, "plans": set()}
+            "releases": {}, "advisories": {}, "open": {}, "plans": set(),
+            "yanked": set(), "freezes": {}}
 
 
 def rotate(s, body):
@@ -95,10 +97,17 @@ def rotate(s, body):
     return {"token": {k: v for k, v in body.items() if k != "token"}}
 
 
-def execute(s, action, ident, body):
+def permitted(action, role):
+    allowed = WRITERS[action]
+    return role in allowed if isinstance(allowed, tuple) else role == allowed
+
+
+def execute(s, action, ident, body, caller):
     """All state-dependent refusals precede mutation. Day advances on success only."""
     if body["day"] < s["day"]:
         raise Error(409, "stale_time")
+    if action == "freezes":
+        check_path(s, "deployment", body["deployment_id"], caller.partition(":")[2] or None)
     if action == "tokens":
         result = rotate(s, body)
     elif action == "plans":
@@ -109,18 +118,28 @@ def execute(s, action, ident, body):
     else:
         result = domain.apply(s, action, ident, body)
     s["day"] = body["day"]
-    return (201 if action in ("releases", "advisories", "plans") else 200), result
+    return (201 if action in ("releases", "advisories", "plans", "freezes") else 200), result
 
 
-def outcome(s, action, ident, body):
+def outcome(s, action, ident, body, caller):
     try:
-        status, value = execute(s, action, ident, body)
+        status, value = execute(s, action, ident, body, caller)
         return status, encode(value)
     except Error as exc:
         return failure(exc)
 
 
-def replay(rows, verify=False):
+def legacy_shape(value):
+    """A retry of a pre-upgrade request returns the pre-upgrade representation."""
+    if isinstance(value, list):
+        return [legacy_shape(item) for item in value]
+    if isinstance(value, dict):
+        return {k: legacy_shape(v) for k, v in value.items()
+                if not (k == "ecosystem" and v == "plain")}
+    return value
+
+
+def replay(rows, verify=False, legacy=False):
     """Rebuild all projections without making responses visible during recovery."""
     s = initial()
     for index, (caller, key, action, ident, payload, status, reply) in enumerate(rows):
@@ -136,24 +155,31 @@ def replay(rows, verify=False):
                 validate("reset", body)
             s = initial(body)
         elif verify:
-            check(index > 0 and caller == WRITERS[action] and type(key) is str and 1 <= len(key) <= 200)
+            check(index > 0 and caller in s["callers"] and permitted(action, caller.partition(":")[0]))
+            check(type(key) is str and 1 <= len(key) <= 200)
+            if legacy:
+                check(action not in ("yanks", "freezes") and legacy_shape(body) == body)
+                check("ecosystem" not in body and all("ecosystem" not in p for p in body.get("packages", [])))
             check(bool(ident) == (action in ("scans", "changes", "exploited")))
             check_path(s, action, ident)
             validate(action, body)
-            check(outcome(s, action, ident, body) == (status, reply))
+            actual, expected = outcome(s, action, ident, body, caller)
+            check(actual == status)
+            if legacy or expected != reply:
+                check(encode(legacy_shape(json.loads(expected))) == reply)
         elif action == "plans":
             # Plans never install anything. Their exact responses stay in SQLite.
             s["day"] = body["day"]
             s["plans"].add(s["day"])
         else:
-            execute(s, action, ident, body)
+            execute(s, action, ident, body, caller)
     return s
 
 
 COLUMNS = "caller, key, action, ident, payload, status, reply"
 READ_ALL = f"SELECT {COLUMNS} FROM events ORDER BY seq"
 INSERT = f"INSERT INTO events ({COLUMNS}) VALUES (?,?,?,?,?,?,?)"
-FORMAT = "exposure-1"
+FORMAT = "exposure-2"
 
 
 class Service:
@@ -183,9 +209,9 @@ class Service:
         try:
             check(type(doc) is dict and set(doc) == {"format", "events", "sha256"})
             rows = doc["events"]
-            check(doc["format"] == FORMAT and type(rows) is list)
+            check(doc["format"] in (FORMAT, "exposure-1") and type(rows) is list)
             check(hashlib.sha256(encode(rows).encode()).hexdigest() == doc["sha256"])
-            return self.replace(rows, replay(rows, verify=True))
+            return self.replace(rows, replay(rows, verify=True, legacy=doc["format"] == "exposure-1"))
         except (Error, ValueError, TypeError, KeyError, AttributeError, IndexError,
                 RecursionError, sqlite3.IntegrityError):
             raise Error(422, "validation_failed") from None
@@ -223,8 +249,8 @@ class Service:
             raise Error(401, "unauthenticated")
         role, _, team = caller.partition(":")
         action, ident = route(method, path)
-        allowed = READERS[action] if method == "GET" else (WRITERS[action],)
-        if role not in allowed:
+        allowed = role in READERS[action] if method == "GET" else permitted(action, role)
+        if not allowed:
             raise Error(403, "forbidden")
         check_path(s, action, ident, team or None)
         if method == "GET":
@@ -249,7 +275,7 @@ class Service:
             if previous[:3] != (action, ident, payload):
                 raise Error(409, "idempotency_key_reuse")
             return previous[3:]
-        status, reply = outcome(s, action, ident, body)
+        status, reply = outcome(s, action, ident, body, caller)
         with self.db:
             self.db.execute(INSERT, (caller, key, action, ident, payload, status, reply))
         return status, reply

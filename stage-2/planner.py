@@ -8,20 +8,25 @@ from validation import version
 number = lru_cache(maxsize=8192)(version)
 
 
-def targets(releases, advisories):
+def targets(releases, advisories, ecosystem='plain'):
     """Walk newest first, recording only entries to and exits from ranges.
 
     Reference counts collapse overlapping ranges of one advisory. Every
     version between two changes has the same effect, so keep the newest.
     """
-    versions = sorted(releases, key=number)
-    keys = list(map(number, versions))
+    def order(text):
+        return number(text, ecosystem)
+
+    versions = sorted(releases, key=order)
+    if not versions:
+        return []
+    keys = list(map(order, versions))
     changes = defaultdict(list)
     for name, advisory in advisories.items():
         for interval in advisory["ranges"]:
             start, end = interval["introduced"], interval["fixed"]
-            lo = bisect_left(keys, number(start)) if start else 0
-            hi = bisect_left(keys, number(end)) if end else len(keys)
+            lo = bisect_left(keys, order(start)) if start else 0
+            hi = bisect_left(keys, order(end)) if end else len(keys)
             if lo < hi:
                 changes[hi - 1].append((name, 1))
                 if lo:
@@ -72,43 +77,65 @@ def cost(advisory, day, deadline=None):
     return advisory["severity"] * (1000 + 9 * likelihood) * (7 + 4 * late_days)
 
 
-def plan(state, body):
-    day, slots = body["day"], body["slots"]
-    result = {**body, "upgrades": []}
-    if not slots:
-        return result
+def package(record):
+    return record.get("ecosystem", "plain"), record["package"]
+
+
+def eligible(state, did, day):
+    return (day % 7 in state["deployments"][did]["windows"]
+            and not any(start <= day <= end for start, end in state.get("freezes", {}).get(did, ())))
+
+
+def candidates(state, day):
     by_package = defaultdict(dict)
     for aid, advisory in state["advisories"].items():
-        by_package[advisory["package"]][aid] = advisory
+        by_package[package(advisory)][aid] = advisory
     runs = {}
+    for did, dep in state["deployments"].items():
+        if eligible(state, did, day):
+            runs[did] = {package(p): number(p["version"], package(p)[0]) for p in dep["packages"]}
+
     groups = defaultdict(dict)
     for (did, aid), exposure in state["open"].items():
-        dep = state["deployments"][did]
-        if day % 7 not in dep["windows"]:
-            continue
-        if did not in runs:
-            runs[did] = {p["package"]: number(p["version"]) for p in dep["packages"]}
-        adv = state["advisories"][aid]
-        groups[did, adv["package"]][aid] = cost(adv, day, exposure["fix_by"])
+        if did in runs:
+            adv = state["advisories"][aid]
+            groups[did, package(adv)][aid] = cost(adv, day, exposure["fix_by"])
 
     options = {}
-    ranked = []
-    for (did, package), weights in groups.items():
-        if package not in options:
-            advisories = by_package[package]
+    for (did, pkg), weights in groups.items():
+        eco, name = pkg
+        if pkg not in options:
+            advisories = by_package[pkg]
             base = {k: cost(v, day) for k, v in advisories.items()}
-            options[package] = (base, targets(state["releases"][package], advisories))
-        base, choices = options[package]
-        current = runs[did][package]
-        best = choose(base, choices, current, weights)
+            releases = [text for text in state["releases"][pkg]
+                        if (eco, name, text) not in state.get("yanked", ())]
+            options[pkg] = (base, targets(releases, advisories, eco))
+        base, choices = options[pkg]
+        best = choose(base, choices, runs[did][pkg], weights)
         if best:
             dep = state["deployments"][did]
             gap = min((w - day - 1) % 7 + 1 for w in dep["windows"])
             priority = best[0] * dep["criticality"] * (6 + gap)
-            ranked.append((-priority, did, package, best[-1]))
-    ranked.sort()
-    result["upgrades"] = [
-        {"deployment_id": did, "package": pkg, "version": target}
-        for _, did, pkg, target in ranked[:slots]
-    ]
-    return result
+            yield priority, did, eco, name, best[-1]
+
+
+def plan(state, body):
+    day, slots = body["day"], body["slots"]
+    upgrades = []
+    if slots:
+        # A single canonical release text represents each equivalent version.
+        # Group best per-deployment choices before taking the highest-value slots.
+        batches = defaultdict(list)
+        for priority, did, eco, name, target in candidates(state, day):
+            key = (eco, name, target, did if eco == "plain" else "")
+            batches[key].append((priority, did))
+        ranked = []
+        for (eco, name, target, _), members in batches.items():
+            priority = sum(value for value, _ in members)
+            ids = sorted(did for _, did in members)
+            ranked.append((-priority, ids[0], eco, name, target, ids))
+        ranked.sort()
+        for _, _, eco, name, target, ids in ranked[:slots]:
+            upgrades.extend({"deployment_id": did, "ecosystem": eco,
+                             "package": name, "version": target} for did in ids)
+    return {**body, "upgrades": upgrades}

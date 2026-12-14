@@ -109,7 +109,7 @@ class JournalTests(unittest.TestCase):
         request = {"day": 0, "slots": 1000}
         result = self.call("/plans", request, key="p", want=201)
         self.assertEqual(result["plan"]["upgrades"],
-                         [{"deployment_id": "A", "package": "pkg", "version": "1.10.0"}])
+                         [{"deployment_id": "A", "ecosystem": "plain", "package": "pkg", "version": "1.10.0"}])
         self.assertEqual(self.call("/exposures"), before)
         self.restart()
         self.assertEqual(self.call("/plans", request, key="p", want=201), result)

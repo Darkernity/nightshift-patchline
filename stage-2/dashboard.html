@@ -1,0 +1,216 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Fleet overview · Exposure</title>
+<style>
+:root{color-scheme:light;--ink:#14253c;--mute:#586b80;--line:#dfe6ec;--blue:#164dd2;--surface:#fff}
+*{box-sizing:border-box}
+[hidden]{display:none!important}
+body{margin:0;background:#f3f6fa;color:var(--ink);font:15px/1.5 system-ui,-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif}
+.wrap{width:min(1160px,92%);margin:auto}
+nav{background:#101f37;color:white}
+nav .wrap,.brand,.row,.bar,form,button,.pill{display:flex;align-items:center;gap:12px}
+nav .wrap{height:70px;justify-content:space-between}
+.brand{font-size:21px;font-weight:720;letter-spacing:-.8px}
+nav small{font-size:13px;color:#c5d4e8}
+svg{flex-shrink:0}
+h1,h2,p{margin:0}
+h1{font-weight:680;letter-spacing:-1.25px;line-height:1.15;font-size:clamp(29px,4vw,38px)}
+h2{letter-spacing:-.5px;font-size:21px;font-weight:660}
+p,.quiet{color:var(--mute)}
+main{padding:42px 0}
+.panel{border:1px solid var(--line);background:white;box-shadow:0 3px 9px #18335804;border-radius:15px}
+#access{display:grid;grid-template-columns:1fr 1fr;margin:clamp(24px,10vh,140px) auto;max-width:960px;overflow:hidden;box-shadow:0 18px 60px #14253c0c}
+#login{padding:clamp(28px,5vw,62px);align-self:center}
+#login p{margin-top:14px;max-width:360px}
+.eyebrow{color:var(--blue);font-size:12px;font-weight:720;text-transform:uppercase;letter-spacing:1.6px;margin-bottom:16px}
+form{margin-top:32px;align-items:stretch;flex-direction:column;gap:10px}
+label{font-size:14px;font-weight:600}
+input,select,button{background:var(--surface);font:inherit;color:inherit;min-height:44px;border:1px solid #c6d2df;border-radius:8px;padding:10px 14px;min-width:0}
+input::placeholder{color:#78899d}
+input:focus-visible,select:focus-visible,button:focus-visible{outline:3px solid #7db7ff;outline-offset:2px}
+button{font-weight:600;justify-content:center;cursor:pointer;white-space:nowrap;transition:background .15s}
+button:hover{background:#edf3fa}
+button.primary{background:var(--blue);color:white;border-color:transparent}
+button.primary:hover{background:#103ea9}
+#alert{margin-top:12px;color:#a9263a;font-size:14px}
+#art{background:radial-gradient(ellipse at 50% 45%,#215ba5,#122d5c 75%);display:flex;align-items:center;justify-content:center;position:relative;overflow:hidden}
+#art svg{width:100%;height:100%;position:absolute}
+.connected #access{display:block;max-width:none;background:none;border:none;box-shadow:none;margin:0 0 28px;overflow:visible}
+.connected #login{display:flex;padding:0;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:18px}
+.connected #art,.connected #explain,.connected .eyebrow,.connected form label{display:none}
+.connected form{flex-direction:row;align-items:center;flex-wrap:wrap;margin:0}
+.connected input{width:190px}
+.connected h1{font-size:31px}
+.connected .primary svg{display:none}
+#metrics{display:grid;grid-template-columns:repeat(5,1fr);gap:14px;margin:24px 0}
+.metric{padding:21px;display:grid;gap:10px}
+.metric>span{color:var(--mute);font-size:14px;font-weight:540}
+.metric strong{font-size:clamp(24px,2.5vw,34px);font-weight:660;letter-spacing:-1px;line-height:1.2;overflow-wrap:anywhere;font-variant-numeric:tabular-nums}
+.metric:first-child{background:#e8effe;border-color:#d1e0fc;color:#1749b1}
+#list{overflow:hidden}
+.bar{justify-content:space-between;flex-wrap:wrap;padding:24px}
+.bar label{font-weight:500;color:var(--mute)}
+select{cursor:pointer;min-width:158px}
+.scroll{overflow-x:auto}
+table{width:100%;border-collapse:collapse;text-align:left;font-size:14px}
+td,th{padding:15px 17px;border-top:1px solid #e6ebf1;vertical-align:middle}
+td:first-child,th:first-child{padding-left:24px}
+td{font-variant-numeric:tabular-nums;max-width:265px;overflow-wrap:anywhere}
+td:first-child{font-weight:620}
+td:nth-child(4){font:13px/1.45 ui-monospace,monospace}
+th{background:#f7f9fc;color:#516276;font-size:13px;font-weight:580;white-space:nowrap}
+tbody tr:hover{background:#f8faff}
+.pill{border-radius:20px;padding:4px 10px;font-size:13px;font-weight:560;width:fit-content;gap:6px}
+.pill:before{content:"";width:6px;height:6px;border-radius:50%;background:currentColor}
+.open{background:#ebf2ff;color:#2153aa}
+.exploited{background:#ffebef;color:#ae233d}
+.overdue{background:#fff2d8;color:#8b5404}
+#empty{padding:48px;text-align:center}
+#count{padding:15px 24px;font-size:13px;border-top:1px solid var(--line)}
+@media(max-width:850px){#access{grid-template-columns:1.35fr 1fr}#metrics{grid-template-columns:repeat(3,1fr)}.metric{padding:16px}}
+@media(max-width:650px){nav .wrap{height:60px}main{padding-top:24px}#access{display:block;margin:5vh 0}#art{display:none}#metrics{grid-template-columns:repeat(2,1fr);gap:8px}.metric:last-child{grid-column:span 2}.bar{padding:18px}.connected form{width:100%}.connected input{width:100%;flex:1 0 100%}.connected button{flex:1}.scroll table{min-width:700px}}
+</style>
+</head>
+<body>
+<nav><div class="wrap">
+  <div class="brand"><svg width="33" height="33" viewBox="0 0 32 32" fill="none" aria-hidden="true">
+    <path d="M4 9 16 2l12 7v14l-12 7-12-7Z" stroke="#6dc5ff" stroke-width="2"/>
+    <path d="M4 9l12 7L28 9M16 16v14M10 6l12 7v7" stroke="#6dc5ff" stroke-width="2"/>
+    <circle cx="22" cy="20" r="3.4" fill="#fff"/></svg>Exposure</div>
+  <small>Operations console</small>
+</div></nav>
+<main class="wrap">
+  <section id="access" class="panel">
+    <div id="login">
+      <div><div class="eyebrow">Operations</div><h1>Fleet overview</h1>
+      <p id="explain">Check open advisories, deadlines and risk across your deployments.</p></div>
+      <form id="auth">
+        <label for="token">Operations token</label>
+        <input id="token" type="password" autocomplete="off" spellcheck="false" aria-label="Operations token" placeholder="Enter your token" data-testid="dashboard-token">
+        <button class="primary" type="submit" data-testid="dashboard-open">Open dashboard
+          <svg width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.8" viewBox="0 0 20 20" aria-hidden="true"><path d="M2 10h16m-7-7 7 7-7 7"/></svg>
+        </button>
+        <button type="button" hidden id="refresh" data-testid="dashboard-refresh">
+          <svg width="16" height="16" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="M17 8a7 7 0 1 0 0 5M17 2v6h-6"/></svg>Refresh
+        </button>
+      </form>
+      <p hidden role="alert" id="alert" data-testid="dashboard-error"></p>
+    </div>
+    <div id="art" aria-hidden="true">
+      <svg viewBox="0 0 440 440" fill="none" preserveAspectRatio="xMidYMid slice">
+        <defs>
+          <pattern id="grid" width="20" height="20" patternUnits="userSpaceOnUse"><circle cx="1" cy="1" r=".9" fill="#8ccaff" opacity=".35"/></pattern>
+          <linearGradient id="top" x2="1" y2="1"><stop stop-color="#b6f4ff"/><stop offset="1" stop-color="#438eff"/></linearGradient>
+          <g id="node"><path d="M0-17 17-8v19L0 20l-17-9V-8Z" fill="#193f7b" stroke="#99cbff"/><path d="M-17-8 0-17 17-8 0 1Z" fill="url(#top)"/><path d="M0 1v19" stroke="#89caff"/></g>
+        </defs>
+        <path fill="url(#grid)" d="M0 0h440v440H0z"/>
+        <g stroke="#609dd9" stroke-opacity=".45"><circle cx="220" cy="220" r="173"/><circle cx="220" cy="220" r="112" stroke-dasharray="3 6"/><circle cx="220" cy="220" r="231"/></g>
+        <path d="M62 162 220 79l158 83v137l-158 82-158-82ZM62 162l316 137M62 299l316-137M220 79v302" stroke="#70baff" stroke-width="1.5" stroke-dasharray="5 5"/>
+        <use href="#node" x="62" y="162"/><use href="#node" x="378" y="162"/><use href="#node" x="220" y="79"/>
+        <use href="#node" x="62" y="299"/><use href="#node" x="378" y="299"/><use href="#node" x="220" y="381"/>
+        <g stroke="#addfff" stroke-width="1.7" stroke-linejoin="round">
+          <path d="m142 186 78 41 78-41v85l-78 41-78-41z" fill="#2866b7"/>
+          <path d="m220 227 78-41v85l-78 41z" fill="#143d80"/>
+          <path d="m142 186 78-41 78 41-78 41z" fill="url(#top)"/>
+          <path d="m142 214 78 41 78-41m-156 28 78 41 78-41" />
+        </g>
+        <g fill="#7effdf"><circle cx="280" cy="211" r="4"/><circle cx="280" cy="239" r="4"/><circle cx="280" cy="267" r="4"/></g>
+      </svg>
+    </div>
+  </section>
+  <div id="fleet" hidden>
+    <section id="metrics" aria-label="Fleet summary"></section>
+    <section id="list" class="panel">
+      <div class="bar"><h2>Open exposures</h2>
+        <div class="row"><label for="ecosystem">Ecosystem</label>
+        <select id="ecosystem" data-testid="exposures-ecosystem">
+          <option value="">All ecosystems</option><option value="plain">Plain</option>
+          <option value="wren">Wren</option><option value="heron">Heron</option><option value="crane">Crane</option>
+        </select></div>
+      </div>
+      <div class="scroll"><table>
+        <thead><tr><th>Deployment</th><th>Advisory</th><th>Package</th><th>Version</th><th>Fix by day</th><th>State</th></tr></thead>
+        <tbody id="exposures" data-testid="exposures"></tbody>
+      </table></div>
+      <p id="empty" hidden>No open exposures match this view.</p>
+      <p id="count" aria-live="polite"></p>
+    </section>
+  </div>
+</main>
+<script>
+"use strict";
+const byId = id => document.getElementById(id);
+const metrics = {day:"Fleet day", open_exposures:"Open exposures", overdue:"Overdue", exploited_open:"Exploited", risk:"Total risk"};
+function element(tag, text, id, style) {
+  const node = document.createElement(tag);
+  if (text !== null) node.textContent = text;
+  if (id) node.dataset.testid = id;
+  if (style) node.className = style;
+  return node;
+}
+function showSummary(summary) {
+  const cards = Object.entries(metrics).map(([key, label]) => {
+    const card = element("div", null, null, "panel metric");
+    card.append(element("span", label), element("strong", summary[key], "summary-" + key.replaceAll("_", "-")));
+    return card;
+  });
+  byId("metrics").replaceChildren(...cards);
+}
+function exposureRow(item) {
+  const id = "exposure-" + item.deployment_id + "/" + item.advisory_id;
+  const tr = element("tr", null, id);
+  const state = item.exploited ? "exploited" : item.overdue ? "overdue" : "open";
+  const badge = element("td", null);
+  badge.append(element("span", state, id + "-state", "pill " + state));
+  tr.append(element("td", item.deployment_id), element("td", item.advisory_id),
+            element("td", item.ecosystem + " " + item.package, id + "-package"),
+            element("td", item.version, id + "-version"), element("td", item.fix_by, id + "-due"), badge);
+  return tr;
+}
+let generation = 0;
+function clearFleet() {
+  document.body.classList.remove("connected");
+  byId("fleet").hidden = byId("refresh").hidden = true;
+  byId("metrics").replaceChildren();
+  byId("exposures").replaceChildren();
+  byId("count").textContent = "";
+}
+async function loadFleet() {
+  const request = ++generation;
+  const token = byId("token").value;
+  const filter = byId("ecosystem").value;
+  byId("alert").hidden = true;
+  async function read(path) {
+    const response = await fetch(path, {headers:{Authorization:"Bearer " + token}, cache:"no-store"});
+    if ([401,403].includes(response.status)) throw new Error("Use a valid operations token to view this fleet.");
+    if (!response.ok) throw new Error("The fleet is unavailable. Please try again.");
+    return response.json();
+  }
+  try {
+    const summary = await read("/summary");
+    const data = await read("/exposures?limit=50" + (filter ? "&ecosystem=" + filter : ""));
+    if (request !== generation) return;
+    showSummary(summary);
+    byId("exposures").replaceChildren(...data.exposures.map(exposureRow));
+    byId("empty").hidden = data.exposures.length !== 0;
+    byId("count").textContent = data.has_more ? "Showing the first 50 exposures" :
+      data.exposures.length + (data.exposures.length === 1 ? " exposure" : " exposures");
+    document.body.classList.add("connected");
+    byId("fleet").hidden = byId("refresh").hidden = false;
+  } catch(error) {
+    if (request !== generation) return;
+    clearFleet();
+    byId("alert").textContent = error.message;
+    byId("alert").hidden = false;
+  }
+}
+byId("auth").addEventListener("submit", event => {event.preventDefault(); loadFleet();});
+byId("refresh").addEventListener("click", loadFleet);
+byId("ecosystem").addEventListener("change", loadFleet);
+byId("token").addEventListener("input", () => {generation++; clearFleet(); byId("alert").hidden = true;});
+</script>
+</body>
+</html>
