@@ -4,6 +4,8 @@ import re
 from bisect import bisect_left, bisect_right, insort
 from functools import lru_cache
 
+import dependencies
+import history
 from validation import Error, check, version, valid_id
 
 _QUERY_KEYS = ("deployment_id", "limit", "after", "ecosystem")
@@ -94,10 +96,14 @@ def _summary_changed(s):
 
 def _record_open(s, deployment_id, advisory_id, day):
     advisory = s["advisories"][advisory_id]
-    s["open"][(deployment_id, advisory_id)] = {
+    key = (deployment_id, advisory_id)
+    before = s["open"].get(key)
+    record = {
         "opened_day": day,
         "fix_by": _fix_by(advisory["severity"], day),
     }
+    s["open"][key] = record
+    history.record_exposure(s, day, key, before, record)
     cache = s.get("_open_by_dep")
     if cache is not None:
         ids = cache.setdefault(deployment_id, [])
@@ -107,8 +113,12 @@ def _record_open(s, deployment_id, advisory_id, day):
     _summary_changed(s)
 
 
-def _record_close(s, deployment_id, advisory_id):
-    del s["open"][(deployment_id, advisory_id)]
+def _record_close(s, deployment_id, advisory_id, day):
+    key = (deployment_id, advisory_id)
+    before = s["open"].get(key)
+    if key in s["open"]:
+        del s["open"][key]
+    history.record_exposure(s, day, key, before, None)
     cache = s.get("_open_by_dep")
     if cache is not None:
         ids = cache.get(deployment_id)
@@ -150,16 +160,30 @@ def _apply_releases(s, ident, body):
     bucket = cache.get(package_key, {})
     if version_key in bucket:
         raise Error(409, "already_released", "release already exists")
+    requires = [
+        {
+            "package": item["package"],
+            "range": {
+                "introduced": item["range"]["introduced"],
+                "fixed": item["range"]["fixed"],
+            },
+        }
+        for item in body.get("requires", [])
+    ]
     if pending:
         s["_release_keys"] = cache
     cache.setdefault(package_key, {})[version_key] = version_text
     s["releases"].setdefault(package_key, {})[version_text] = day
+    s.setdefault("requirements", {})[
+        (ecosystem, package, version_key)
+    ] = _copy(requires)
     return {
         "release": {
             "ecosystem": ecosystem,
             "package": package,
             "version": version_text,
             "day": day,
+            "requires": _copy(requires),
         }
     }
 
@@ -241,6 +265,7 @@ def _apply_scans(s, ident, body):
     ]
     if pending:
         s["_release_keys"] = cache
+    history.ensure(s)
     deployment["packages"] = [
         {
             "ecosystem": item.get("ecosystem", "plain"),
@@ -256,6 +281,7 @@ def _apply_scans(s, ident, body):
         )
     ]
     deployment["last_scan_day"] = day
+    history.record_deployment(s, day, ident, deployment)
     if s.get("_dep_pkg") is not None:
         s["_dep_pkg"][ident] = new_versions
 
@@ -274,7 +300,7 @@ def _apply_scans(s, ident, body):
                 if holds and key not in s["open"]:
                     _record_open(s, ident, advisory_id, day)
                 elif not holds and key in s["open"]:
-                    _record_close(s, ident, advisory_id)
+                    _record_close(s, ident, advisory_id, day)
     return {"deployment": _copy(deployment)}
 
 
@@ -282,10 +308,13 @@ def _apply_changes(s, ident, body):
     deployment = s["deployments"].get(ident)
     if deployment is None:
         raise Error(404, "not_found", "deployment not found")
+    day = body["day"]
+    history.ensure(s)
     if "criticality" in body:
         deployment["criticality"] = body["criticality"]
     if "windows" in body:
         deployment["windows"] = list(body["windows"])
+    history.record_deployment(s, day, ident, deployment)
     _summary_changed(s)
     return {"deployment": _copy(deployment)}
 
@@ -361,6 +390,10 @@ def apply(s, action, ident, body):
     if action == "freezes":
         return _apply_freezes(s, ident, body)
     raise ValueError("unknown action: %r" % (action,))
+
+
+def at(s, day):
+    return history.at(s, day)
 
 
 def deployment(s, ident):
@@ -444,6 +477,9 @@ def exposures(s, team, query):
         )
 
     day = s["day"]
+    cutoff = s.get("_as_of")
+    deployments = s["deployments"]
+    origins_cache = {}
     rows = []
     has_more = False
     for deployment_id in deployment_ids:
@@ -457,12 +493,18 @@ def exposures(s, team, query):
         if start >= len(advisory_ids):
             continue
         packages = _dep_packages(s, deployment_id)
+        origins = origins_cache.get(deployment_id)
+        if origins is None:
+            origins = dependencies.origins(
+                s, deployments[deployment_id])
+            origins_cache[deployment_id] = origins
         for advisory_id in advisory_ids[start:]:
             advisory = s["advisories"][advisory_id]
             ecosystem = advisory.get("ecosystem", "plain")
             if ecosystem_filter is not None and ecosystem != ecosystem_filter:
                 continue
-            version_text = packages.get((ecosystem, advisory["package"]))
+            package_key = (ecosystem, advisory["package"])
+            version_text = packages.get(package_key)
             if version_text is None:
                 continue
             if len(rows) >= limit:
@@ -470,6 +512,11 @@ def exposures(s, team, query):
                 break
             exposure = s["open"][(deployment_id, advisory_id)]
             fix_by = exposure["fix_by"]
+            exploited_day = advisory["exploited_day"]
+            exploited = (
+                exploited_day is not None
+                and (cutoff is None or exploited_day <= cutoff)
+            )
             rows.append({
                 "deployment_id": deployment_id,
                 "advisory_id": advisory_id,
@@ -478,8 +525,9 @@ def exposures(s, team, query):
                 "version": version_text,
                 "opened_day": exposure["opened_day"],
                 "fix_by": fix_by,
-                "exploited": advisory["exploited_day"] is not None,
+                "exploited": exploited,
                 "overdue": day > fix_by,
+                "via": list(origins.get(package_key, ())),
             })
         if has_more:
             break
@@ -488,6 +536,7 @@ def exposures(s, team, query):
 
 def summary(s):
     day = s["day"]
+    cutoff = s.get("_as_of")
     cache = s.get("_summary_cache")
     if cache is not None and cache["day"] == day:
         return dict(cache["value"])
@@ -506,7 +555,10 @@ def summary(s):
         fix_by = exposure["fix_by"]
         is_overdue = day > fix_by
         exploited_day = advisory["exploited_day"]
-        exploited = exploited_day is not None
+        exploited = (
+            exploited_day is not None
+            and (cutoff is None or exploited_day <= cutoff)
+        )
         if is_overdue:
             overdue += 1
         if exploited:

@@ -1,9 +1,10 @@
-"""Domain tests and independent validation gates for Exposure stage 2."""
+"""Domain tests and independent validation gates for Exposure stage 3."""
 import copy
 import unittest
 
 import validation
 from validation import Error, check, valid_id, validate, version
+import dependencies
 import domain
 import planner
 
@@ -34,6 +35,7 @@ def empty_state():
         "open": {},
         "yanked": set(),
         "freezes": {},
+        "requirements": {},
     }
 
 
@@ -757,16 +759,127 @@ class ValidationGate(unittest.TestCase):
         ):
             self.assertValidationError("freezes", body)
 
+    def test_release_requires_validation(self):
+        valid = (
+            {"package": "app", "version": "1.2.3", "day": 0},
+            {"package": "app", "version": "1.2.3", "day": 0,
+             "requires": []},
+            {"ecosystem": "wren", "package": "app",
+             "version": "2.1.0", "day": 3,
+             "requires": [{"package": "libz",
+                           "range": {"introduced": "1.2.0",
+                                     "fixed": "2.0.0"}}]},
+            {"ecosystem": "heron", "package": "app",
+             "version": "2.0", "day": 3,
+             "requires": [{"package": "libz",
+                           "range": {"introduced": "1.0.dev0",
+                                     "fixed": None}}]},
+            {"ecosystem": "crane", "package": "app",
+             "version": "1.2", "day": 3,
+             "requires": [{"package": "zeta",
+                           "range": {"introduced": "1.2-0",
+                                     "fixed": None}},
+                          {"package": "libz",
+                           "range": {"introduced": None,
+                                     "fixed": "2.0"}}]},
+            {"package": "app", "version": "1.2.3", "day": 0,
+             "requires": [
+                 {"package": "p%d" % i,
+                  "range": {"introduced": None, "fixed": None}}
+                 for i in range(10)
+             ]},
+        )
+        for body in valid:
+            self.assertIsNone(validate("releases", body))
+        base = {"package": "app", "version": "1.0.0", "day": 0}
+        bads = [
+            {"requires": None},
+            {"requires": {}},
+            {"requires": [None]},
+            {"requires": [{"package": "libz"}]},
+            {"requires": [{"range": {"introduced": None, "fixed": None}}]},
+            {"requires": [{"package": "libz",
+                           "range": {"introduced": None, "fixed": None},
+                           "extra": 1}]},
+            {"requires": [{"package": "libz",
+                           "range": {"introduced": None, "fixed": None},
+                           "ecosystem": "wren"}]},
+            {"requires": [{"package": "app",
+                           "range": {"introduced": None, "fixed": None}}]},
+            {"requires": [{"package": "Libz",
+                           "range": {"introduced": None, "fixed": None}}]},
+            {"requires": [{"package": "libz",
+                           "range": {"introduced": "1.0.0",
+                                     "fixed": "1.0.0"}}]},
+            {"requires": [{"package": "libz",
+                           "range": {"introduced": "2.0.0",
+                                     "fixed": "1.0.0"}}]},
+            {"requires": [{"package": "libz",
+                           "range": {"introduced": "1.0",
+                                     "fixed": "2.0.0"}}]},
+            {"requires": [{"package": "libz",
+                           "range": {"introduced": "01.0.0",
+                                     "fixed": "2.0.0"}}]},
+            {"requires": [{"package": "libz",
+                           "range": {"introduced": "1.0.0"}}]},
+            {"requires": [{"package": "libz",
+                           "range": {"introduced": "1.0.0",
+                                     "fixed": "2.0.0", "extra": 1}}]},
+            {"requires": [
+                {"package": "libz",
+                 "range": {"introduced": None, "fixed": None}},
+                {"package": "libz",
+                 "range": {"introduced": "1.0.0", "fixed": "2.0.0"}},
+            ]},
+            {"requires": [
+                {"package": "p%d" % i,
+                 "range": {"introduced": None, "fixed": None}}
+                for i in range(11)
+            ]},
+        ]
+        for extra in bads:
+            body = dict(base)
+            body.update(extra)
+            self.assertValidationError("releases", body)
+        # Range bounds follow the release ecosystem, including alias equality.
+        for eco, text, req_range in (
+            ("wren", "2.0", {"introduced": None, "fixed": None}),
+            ("wren", "2.0.0", {"introduced": "1.0.0",
+                               "fixed": "1.0.0+build"}),
+            ("heron", "2.0", {"introduced": "2.0",
+                              "fixed": "2.0.0"}),
+            ("heron", "2.0", {"introduced": "1.2-3",
+                              "fixed": "2.0"}),
+            ("crane", "1.2", {"introduced": "a1.2",
+                              "fixed": "2.0"}),
+            ("crane", "1.2", {"introduced": "1.2",
+                              "fixed": "1.2-0"}),
+            ("plain", "1.0.0", {"introduced": "1.0.0-rc.1",
+                                "fixed": "1.0.0"}),
+        ):
+            self.assertValidationError("releases", {
+                "ecosystem": eco, "package": "app", "version": text,
+                "day": 0,
+                "requires": [{"package": "libz", "range": req_range}],
+            })
+        # Yanks do not take requires.
+        self.assertValidationError("yanks", {
+            "package": "libz", "version": "1.0.0", "day": 0,
+            "requires": [],
+        })
+
 class DomainTests(unittest.TestCase):
     def setUp(self):
         self.s = empty_state()
         add_deployment(self.s, "d1", team_id="t1", criticality=3)
         add_deployment(self.s, "d2", team_id="t2", criticality=2)
 
-    def release(self, package, text, day=0, ecosystem=None):
+    def release(self, package, text, day=0, ecosystem=None, requires=None):
         body = {"package": package, "version": text, "day": day}
         if ecosystem is not None:
             body["ecosystem"] = ecosystem
+        if requires is not None:
+            body["requires"] = requires
         return domain.apply(self.s, "releases", None, body)
 
     def advisory(self, advisory_id, package="libz", ranges=None,
@@ -839,7 +952,7 @@ class DomainTests(unittest.TestCase):
         self.assertEqual(result, {
             "release": {
                 "ecosystem": "plain", "package": "libz",
-                "version": "1.0.0", "day": 2,
+                "version": "1.0.0", "day": 2, "requires": [],
             },
         })
         self.release("libz", "1.2.0", day=3)
@@ -1089,6 +1202,7 @@ class DomainTests(unittest.TestCase):
             "fix_by": 92,
             "exploited": False,
             "overdue": False,
+            "via": ["libz"],
         })
         team_result = domain.exposures(self.s, "t1", {})
         self.assertEqual(
@@ -1578,6 +1692,193 @@ class DomainTests(unittest.TestCase):
                 "deployment_id": ["missing"], "ecosystem": ["rust"]})
         self.assertEqual((caught.exception.status, caught.exception.code),
                          (422, "validation_failed"))
+
+
+    def test_release_requires_storage_and_response(self):
+        requires = [{
+            "package": "libz",
+            "range": {"introduced": "1.2.0", "fixed": "2.0.0"},
+        }]
+        body = {
+            "ecosystem": "wren", "package": "app", "version": "2.1.0",
+            "day": 3, "requires": requires,
+        }
+        snapshot = copy.deepcopy(body)
+        result = domain.apply(self.s, "releases", None, body)
+        self.assertEqual(body, snapshot)
+        self.assertEqual(result["release"]["requires"], requires)
+        self.assertIsNone(validate("releases", body))
+        key = ("wren", "app", version("2.1.0", "wren"))
+        self.assertEqual(self.s["requirements"][key], requires)
+        self.assertEqual(self.s["requirements"][("wren", "app",
+                         version("2.1.0+build", "wren"))], requires)
+        result["release"]["requires"][0]["range"]["fixed"] = "9.9.9"
+        self.assertEqual(
+            self.s["requirements"][key][0]["range"]["fixed"], "2.0.0")
+        plain = domain.apply(self.s, "releases", None, {
+            "package": "plainpkg", "version": "1.0.0", "day": 4,
+        })
+        self.assertEqual(plain["release"]["requires"], [])
+        self.assertEqual(
+            self.s["requirements"][("plain", "plainpkg",
+                                    version("1.0.0", "plain"))], [])
+        empty = domain.apply(self.s, "releases", None, {
+            "package": "emptyreq", "version": "1.0.0", "day": 4,
+            "requires": [],
+        })
+        self.assertEqual(empty["release"]["requires"], [])
+
+    def test_dependencies_origins_gate(self):
+        s = {"requirements": {}}
+        record = {"packages": []}
+        self.assertEqual(dependencies.origins(s, record), {})
+        one = {"packages": [{"ecosystem": "plain", "package": "libz",
+                             "version": "1.0.0"}]}
+        self.assertEqual(dependencies.origins(s, one),
+                         {("plain", "libz"): ["libz"]})
+
+        req = lambda pkg, start=None, fixed=None: {
+            "package": pkg,
+            "range": {"introduced": start, "fixed": fixed},
+        }
+        s = {"requirements": {
+            ("plain", "app", version("1.0.0", "plain")): [
+                req("libz", "1.0.0", "2.0.0")],
+            ("plain", "worker", version("1.0.0", "plain")): [
+                req("libz", "9.0.0", None)],
+            ("plain", "zeta", version("1.0.0", "plain")): [
+                req("libz", None, None)],
+        }}
+        record = {"packages": [
+            {"ecosystem": "plain", "package": "libz", "version": "1.0.0"},
+            {"ecosystem": "plain", "package": "worker",
+             "version": "1.0.0"},
+            {"ecosystem": "plain", "package": "zeta", "version": "1.0.0"},
+            {"ecosystem": "plain", "package": "app", "version": "1.0.0"},
+        ]}
+        result = dependencies.origins(s, record)
+        self.assertEqual(result, {
+            ("plain", "libz"): ["app", "worker", "zeta"],
+            ("plain", "app"): ["app"],
+            ("plain", "worker"): ["worker"],
+            ("plain", "zeta"): ["zeta"],
+        })
+        reversed_record = {"packages": list(reversed(record["packages"]))}
+        self.assertEqual(dependencies.origins(s, reversed_record), result)
+
+        # Requirements naming missing packages are ignored; installed packages
+        # without incoming edges remain top-level; failed ranges still make edges.
+        s2 = {"requirements": {
+            ("plain", "app", version("1.0.0", "plain")): [
+                req("missing", None, None)],
+            ("plain", "worker", version("1.0.0", "plain")): [
+                req("libz", "1.0.0", "1.0.0")],
+        }}
+        record2 = {"packages": [
+            {"ecosystem": "plain", "package": "app", "version": "1.0.0"},
+            {"ecosystem": "plain", "package": "worker",
+             "version": "1.0.0"},
+            {"ecosystem": "plain", "package": "libz", "version": "1.0.0"},
+        ]}
+        self.assertEqual(dependencies.origins(s2, record2), {
+            ("plain", "app"): ["app"],
+            ("plain", "worker"): ["worker"],
+            ("plain", "libz"): ["worker"],
+        })
+
+        # A pure cycle has no top-level reachability; a cycle reachable from a
+        # top-level package inherits that top-level origin.
+        cycle_req = {
+            ("plain", "a", version("1.0.0", "plain")): [
+                req("b", None, None)],
+            ("plain", "b", version("1.0.0", "plain")): [
+                req("a", None, None)],
+        }
+        cycle_record = {"packages": [
+            {"ecosystem": "plain", "package": "a", "version": "1.0.0"},
+            {"ecosystem": "plain", "package": "b", "version": "1.0.0"},
+        ]}
+        self.assertEqual(
+            dependencies.origins({"requirements": cycle_req}, cycle_record),
+            {("plain", "a"): [], ("plain", "b"): []})
+        rooted = dict(cycle_req)
+        rooted[("plain", "root", version("1.0.0", "plain"))] = [
+            req("a", None, None)]
+        rooted_record = {"packages": cycle_record["packages"] + [
+            {"ecosystem": "plain", "package": "root", "version": "1.0.0"}]}
+        self.assertEqual(
+            dependencies.origins({"requirements": rooted}, rooted_record), {
+                ("plain", "a"): ["root"],
+                ("plain", "b"): ["root"],
+                ("plain", "root"): ["root"],
+            })
+
+        # Requirements stay within their ecosystem, and aliases resolve to the
+        # canonical requirement key.
+        s3 = {"requirements": {
+            ("wren", "app", version("1.0.0+build", "wren")): [
+                req("libz", None, None)],
+            ("crane", "app", version("1.2-0", "crane")): [
+                req("libz", None, None), req("worker", None, None)],
+            ("heron", "top", version("2.0", "heron")): [
+                req("libz", None, None)],
+        }}
+        record3 = {"packages": [
+            {"ecosystem": "wren", "package": "app", "version": "1.0.0"},
+            {"ecosystem": "wren", "package": "libz", "version": "1.0.0"},
+            {"ecosystem": "crane", "package": "app", "version": "1.2"},
+            {"ecosystem": "crane", "package": "libz", "version": "1.2"},
+            {"ecosystem": "crane", "package": "worker", "version": "1.2"},
+            {"ecosystem": "heron", "package": "top", "version": "2.0.0"},
+            {"ecosystem": "heron", "package": "libz", "version": "2.0.0"},
+        ]}
+        result3 = dependencies.origins(s3, record3)
+        self.assertEqual(result3[("wren", "libz")], ["app"])
+        self.assertEqual(result3[("wren", "app")], ["app"])
+        self.assertEqual(result3[("crane", "libz")], ["app"])
+        self.assertEqual(result3[("crane", "worker")], ["app"])
+        self.assertEqual(result3[("heron", "libz")], ["top"])
+
+    def test_exposures_include_via_and_cache_origins(self):
+        self.release("libz", "1.0.0", 0)
+        self.release("app", "1.0.0", 0, requires=[
+            {"package": "libz",
+             "range": {"introduced": "1.0.0", "fixed": "2.0.0"}}])
+        self.release("worker", "1.0.0", 0, requires=[
+            {"package": "libz",
+             "range": {"introduced": "9.0.0", "fixed": None}}])
+        self.scan("d1", [
+            ("libz", "1.0.0"), ("worker", "1.0.0"), ("app", "1.0.0"),
+        ], 1)
+        self.advisory("A1", day=1)
+        self.advisory("A2", day=1)
+        self.s["day"] = 1
+        from unittest import mock
+        original = dependencies.origins
+        calls = []
+        def counted(state, record):
+            calls.append(record["deployment_id"])
+            return original(state, record)
+        with mock.patch("domain.dependencies.origins", side_effect=counted):
+            result = domain.exposures(self.s, None, {})
+        self.assertEqual(calls, ["d1"])
+        self.assertEqual(len(result["exposures"]), 2)
+        self.assertEqual(result["exposures"][0]["via"], ["app", "worker"])
+        self.assertEqual(calls, ["d1"])
+        self.assertIs(domain.dependencies.origins, original)
+        # A pure cycle yields an empty via list.
+        self.release("cyca", "1.0.0", 0, requires=[
+            {"package": "cycb", "range": {"introduced": None,
+                                          "fixed": None}}])
+        self.release("cycb", "1.0.0", 0, requires=[
+            {"package": "cyca", "range": {"introduced": None,
+                                          "fixed": None}}])
+        self.scan("d2", [("cyca", "1.0.0"), ("cycb", "1.0.0")], 2)
+        self.advisory("Acyc", package="cyca", day=2,
+                      ranges=[{"introduced": None, "fixed": None}])
+        rows = domain.exposures(self.s, "t2", {})["exposures"]
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["via"], [])
 
 
 
