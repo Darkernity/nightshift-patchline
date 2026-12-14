@@ -4,6 +4,7 @@ import unittest
 
 from validation import Error, check, valid_id, validate, version
 import domain
+import planner
 
 
 def reset_body():
@@ -887,6 +888,33 @@ class DomainTests(unittest.TestCase):
             "exploited_open": 2,
             "risk": (5 + 2) * 75 * 10 * 5,
         })
+
+    def test_plan_does_not_change_state_scan_or_exposures(self):
+        self.release("libz", "1.0.0", 0)
+        self.release("libz", "1.2.0", 0)
+        self.scan("d1", [("libz", "1.0.0")], 1)
+        self.advisory("A1", severity=75, day=1)
+        self.s["day"] = 1
+        before = copy.deepcopy(self.s)
+        result = planner.plan(self.s, {"day": 2, "slots": 5})
+        self.assertEqual(result["day"], 2)
+        self.assertEqual(result["slots"], 5)
+        self.assertEqual(result["upgrades"], [{
+            "deployment_id": "d1", "package": "libz", "version": "1.2.0",
+        }])
+        self.assertEqual(self.s, before)
+        record = domain.deployment(self.s, "d1")
+        self.assertEqual(record["packages"],
+                         [{"package": "libz", "version": "1.0.0"}])
+        self.assertEqual(record["last_scan_day"], 1)
+        rows = domain.exposures(self.s, "t1", {})["exposures"]
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["version"], "1.0.0")
+        self.assertEqual((rows[0]["opened_day"], rows[0]["fix_by"]),
+                         (1, 31))
+        empty = planner.plan(self.s, {"day": 3, "slots": 0})
+        self.assertEqual(empty["upgrades"], [])
+        self.assertEqual(self.s, before)
 
     def test_summary_exploited_day_not_yet_reached(self):
         add_deployment(self.s, "d1", team_id="t1", criticality=3)
