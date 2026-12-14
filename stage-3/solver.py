@@ -4,6 +4,7 @@ All decisions are simultaneous. Unrelated broken requirements in the last
 scan are allowed. A broken edge incident to a changed package forces its
 other endpoint to change too. Branch only on these forced endpoints.
 """
+from bisect import bisect_right
 from collections import defaultdict
 from functools import lru_cache
 
@@ -27,6 +28,7 @@ class Catalog:
                 ((order(text, eco), text) for text in versions
                  if (eco, name, text) not in state["yanked"]), reverse=True)
         self.rules = {}
+        boundaries = defaultdict(set)
         for release, needs in state["requirements"].items():
             if not needs:
                 continue
@@ -36,6 +38,19 @@ class Catalog:
                                        for bound in (item["range"]["introduced"], item["range"]["fixed"]))
                 for item in needs
             }
+            for target, interval in self.rules[release].items():
+                boundaries[eco, target].update(end for end in interval if end is not None)
+        # For dependency feasibility, versions with identical outgoing rules
+        # and the same position relative to every incoming bound are equivalent.
+        # Keep costs and exposure closure separate when choosing representatives.
+        self.classes = {}
+        for (eco, name), versions in self.available.items():
+            cuts = sorted(boundaries[eco, name])
+            group = {}
+            for key, text in versions:
+                outgoing = self.rules.get((eco, name, key), {})
+                signature = bisect_right(cuts, key), tuple(sorted(outgoing.items()))
+                self.classes[eco, name, text] = group.setdefault(signature, len(group))
         self.advisories = defaultdict(list)
         for aid, adv in state["advisories"].items():
             self.advisories[adv["ecosystem"], adv["package"]].append((aid, adv))
@@ -56,13 +71,22 @@ class Deployment:
     def needs(self, name, key):
         return self.catalog.rules.get((self.eco, name, key), {})
 
-    def options(self, name, budget):
+    def options(self, name, budget, preferred=None, advisories=()):
+        choices = {}
         for key, text in self.catalog.available[self.eco, name]:
             if key <= self.current[name]:
                 break
             cost = int(self.eco == "plain" or (self.eco, name, text) not in self.paid)
-            if cost <= budget:
-                yield cost, key, text
+            if cost > budget:
+                continue
+            group = self.catalog.classes[self.eco, name, text], cost
+            if group in choices and text != preferred:
+                continue
+            if preferred is not None and text != preferred:
+                if not any(not contains(adv, text) for adv in advisories):
+                    continue
+            choices[group] = cost, key, text
+        return choices.values()
 
     def repair(self, changes, budget):
         """Return an extension satisfying every touched edge, or None."""
@@ -123,12 +147,11 @@ class Deployment:
             return []
         advisories = [adv for aid, adv in self.catalog.advisories[self.eco, name]
                       if (self.did, aid) in self.catalog.state["open"]]
-        options = sorted(self.options(name, budget), key=lambda o: (o[0], o[2] != preferred))
+        options = sorted(self.options(name, budget, preferred, advisories),
+                         key=lambda o: (o[0], o[2] != preferred))
         # First try a single additional slot, then allow a joint upgrade.
         for limit in ([1, budget] if budget > 1 else [budget]):
             for cost, key, text in options:
-                if text != preferred and not any(not contains(adv, text) for adv in advisories):
-                    continue
                 changes = {**self.fixed, name: (key, text)}
                 answer = self.repair(changes, limit - cost)
                 if answer is not None:

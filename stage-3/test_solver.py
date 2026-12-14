@@ -65,6 +65,15 @@ class SolverTests(unittest.TestCase):
         del s["requirements"]["plain", "p", (2, 0, 0)]
         self.assertEqual(len(plan(s, {"day": 0, "slots": 1})["upgrades"]), 1)
 
+    def test_long_chain_of_equivalent_choices(self):
+        names = [f"p{i}" for i in range(30)]
+        versions = ["1", "2", "3", "4"]
+        rules = {(parent, v): [requirement(child, "2")]
+                 for parent, child in zip(names, names[1:]) for v in versions[1:]}
+        state = fleet(dict.fromkeys(names, versions), rules, ["p0"], "heron")
+        self.assertEqual(plan(state, {"day": 0, "slots": 29})["upgrades"], [])
+        self.assertEqual(len(plan(state, {"day": 0, "slots": 30})["upgrades"]), 30)
+
     def test_legal_and_maximal_against_enumeration(self):
         rng = random.Random(2026)
         names = ["a", "b", "c", "d"]

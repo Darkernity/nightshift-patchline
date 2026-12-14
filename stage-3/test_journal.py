@@ -5,7 +5,7 @@ import tempfile
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 
-from service import Service, encode
+from service import Service, encode, snapshot_digest
 
 
 class JournalTests(unittest.TestCase):
@@ -80,6 +80,27 @@ class JournalTests(unittest.TestCase):
         self.restart()
         self.assertEqual(self.call("/releases", release, "feed", "old", 201), reply)
 
+    def test_stage_two_history_floor_survives_restart_and_another_transfer(self):
+        release = {"ecosystem": "heron", "package": "old", "version": "1", "day": 10}
+        reply = {"release": release}
+        rows = [["", "", "reset", "", encode(self.seed), 204, ""],
+                ["feed", "prior", "releases", "", encode(release), 201, encode(reply)]]
+        doc = {"format": "exposure-2", "events": rows,
+               "sha256": hashlib.sha256(encode(rows).encode()).hexdigest()}
+        self.call("/_test/import", doc, want=204)
+        self.call("/deployments/A/changes", {"day": 12, "criticality": 3}, key="change")
+        self.call("/_test/import", self.call("/_test/export"), want=204)
+        self.restart()
+        for path in ("/deployments/A", "/exposures", "/summary"):
+            self.call(path + "?as_of=9", want=422)
+            self.call(path + "?as_of=10")
+            self.call(path + "?as_of=13", want=422)
+        self.assertEqual(self.call("/summary?as_of=11")["day"], 11)
+        self.assertEqual(self.call("/deployments/A?as_of=11")["deployment"]["criticality"], 1)
+        self.assertEqual(self.call("/releases", release, "feed", "prior", 201), reply)
+        self.reset()
+        self.call("/summary?as_of=0")
+
     def test_freeze_and_shared_slot_survive_restart(self):
         package = {"ecosystem": "heron", "package": "p"}
         for v in ("1.0", "2", "3.0"):
@@ -124,7 +145,7 @@ class JournalTests(unittest.TestCase):
         corrupt = self.call("/_test/export")
         corrupt["events"][-1][-1] = "{}"
         self.call("/_test/import", corrupt, want=422)
-        corrupt["sha256"] = hashlib.sha256(encode(corrupt["events"]).encode()).hexdigest()
+        corrupt["sha256"] = snapshot_digest(encode(corrupt["events"]), corrupt["floor"])
         self.call("/_test/import", corrupt, want=422)
         self.restart()
         self.assertEqual(before, self.call("/_test/export"))
