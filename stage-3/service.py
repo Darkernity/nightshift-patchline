@@ -304,6 +304,9 @@ class Service:
         check_path(s, action, ident, team or None)
         if method == "GET":
             query = parse_qs(url.query, keep_blank_values=True)
+            if action == "exposures" and "as_of" in query:
+                # Pagination errors have precedence over an invalid historical day.
+                domain.exposure_filters({k: v for k, v in query.items() if k != "as_of"})
             if action in ("deployment", "summary", "exposures"):
                 day = read_day(query, self.floor, s["day"])
                 if day != s["day"]:

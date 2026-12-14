@@ -101,6 +101,11 @@ class JournalTests(unittest.TestCase):
         self.reset()
         self.call("/summary?as_of=0")
 
+    def test_pagination_errors_precede_historical_day(self):
+        for bad in ("limit=0", "after=missing-slash"):
+            expected = self.call("/exposures?" + bad, want=422)
+            self.assertEqual(self.call("/exposures?as_of=1&" + bad, want=422), expected)
+
     def test_freeze_and_shared_slot_survive_restart(self):
         package = {"ecosystem": "heron", "package": "p"}
         for v in ("1.0", "2", "3.0"):
