@@ -143,7 +143,13 @@ tbody tr:hover{background:#f8faff}
 <script>
 "use strict";
 const byId = id => document.getElementById(id);
-const metrics = {day:"Fleet day", open_exposures:"Open exposures", overdue:"Overdue", exploited_open:"Exploited", risk:"Total risk"};
+const metrics = [
+  ["day", "Fleet day", "summary-day"],
+  ["open_exposures", "Open exposures", "summary-open-exposures"],
+  ["overdue", "Overdue", "summary-overdue"],
+  ["exploited_open", "Exploited", "summary-exploited-open"],
+  ["risk", "Total risk", "summary-risk"]
+];
 function element(tag, text, id, style) {
   const node = document.createElement(tag);
   if (text !== null) node.textContent = text;
@@ -152,9 +158,9 @@ function element(tag, text, id, style) {
   return node;
 }
 function showSummary(summary) {
-  const cards = Object.entries(metrics).map(([key, label]) => {
+  const cards = metrics.map(([key, label, id]) => {
     const card = element("div", null, null, "panel metric");
-    card.append(element("span", label), element("strong", summary[key], "summary-" + key.replaceAll("_", "-")));
+    card.append(element("span", label), element("strong", summary[key], id));
     return card;
   });
   byId("metrics").replaceChildren(...cards);
@@ -187,7 +193,9 @@ async function loadFleet() {
     const response = await fetch(path, {headers:{Authorization:"Bearer " + token}, cache:"no-store"});
     if ([401,403].includes(response.status)) throw new Error("Use a valid operations token to view this fleet.");
     if (!response.ok) throw new Error("The fleet is unavailable. Please try again.");
-    return response.json();
+    // Preserve day numbers beyond JavaScript's exact integer range.
+    const text = await response.text();
+    return JSON.parse(text.replace(/("(?:day|fix_by)"\s*:\s*)(\d{16,})/g, '$1"$2"'));
   }
   try {
     const summary = await read("/summary");
