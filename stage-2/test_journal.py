@@ -62,6 +62,48 @@ class JournalTests(unittest.TestCase):
             self.assertEqual(self.call("/summary")["day"], 2)
             self.assertEqual(self.call("/_test/export"), exported)
 
+    def test_stage_one_transfer_keeps_the_old_receipt(self):
+        # The first service stored a compact JSON request and the exact reply.
+        release = {"package": "legacy", "version": "1.0.0", "day": 0}
+        reply = {"release": release}
+        rows = [["", "", "reset", "", encode(self.seed), 204, ""],
+                ["feed", "old", "releases", "", encode(release), 201, encode(reply)]]
+        doc = {"format": "exposure-1", "events": rows,
+               "sha256": hashlib.sha256(encode(rows).encode()).hexdigest()}
+        self.call("/_test/import", doc, want=204)
+        self.assertEqual(self.call("/releases", release, "feed", "old", 201), reply)
+        self.call("/releases", release, "feed", "other", 409)
+        scan = {"packages": [{"package": "legacy", "version": "1.0.0"}], "day": 1}
+        dep = self.call("/deployments/A/scans", scan, "scanner", "scan")["deployment"]
+        self.assertEqual(dep["packages"][0]["ecosystem"], "plain")
+        self.call("/_test/import", self.call("/_test/export"), want=204)
+        self.restart()
+        self.assertEqual(self.call("/releases", release, "feed", "old", 201), reply)
+
+    def test_freeze_and_shared_slot_survive_restart(self):
+        package = {"ecosystem": "heron", "package": "p"}
+        for v in ("1.0", "2", "3.0"):
+            self.call("/releases", {**package, "day": 0, "version": v}, "feed", v, 201)
+        self.call("/advisories", {**package, "advisory_id": "H", "day": 0, "severity": 80,
+                                  "likelihood": 40, "ranges": [{"introduced": None, "fixed": "2.0"}]},
+                  "feed", "adv", 201)
+        self.call("/deployments/B/changes", {"day": 0, "windows": [0]}, key="change")
+        for d in ("A", "B"):
+            self.call(f"/deployments/{d}/scans", {"day": 0, "packages": [{**package, "version": "1"}]},
+                      "scanner", d)
+        freeze = {"deployment_id": "A", "from": 0, "until": 7, "day": 0}
+        self.call("/freezes", freeze, "T", "hold", 201)
+        self.call("/tokens", {"team_id": "T", "token": "T2", "day": 0}, key="changeTeam")
+        self.call("/yanks", {**package, "version": "3", "day": 0}, "feed", "yank")
+        self.call("/_test/import", self.call("/_test/export"), want=204)
+        self.restart()
+        for day in (0, 7, 14):
+            result = self.call("/plans", {"day": day, "slots": 1}, key=str(day), want=201)
+            upgrades = result["plan"]["upgrades"]
+            self.assertEqual([u["deployment_id"] for u in upgrades], ["B"] if day <= 7 else ["A", "B"])
+            self.assertTrue(all(u["version"] == "2" for u in upgrades))
+        self.assertEqual(self.call("/freezes", freeze, "T2", "hold", 201), {"freeze": freeze})
+
     def test_order_and_identity(self):
         self.release("1.0.0", 15)
         for tok, want in [("bad", 401), ("feed", 403), ("scanner", 404)]:
