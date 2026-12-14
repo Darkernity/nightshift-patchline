@@ -183,8 +183,35 @@ def _validate_advisories(body):
 
 
 def _validate_exploited(body):
+    _check_keys_with_optional(body, {"day"}, {"since"})
+    _check_day(body["day"])
+    if "since" in body:
+        _check_int(body["since"], low=0, high=body["day"])
+
+
+def _validate_amendments(body, ecosystem):
+    _check_keys_with_optional(body, {"day"}, {"severity", "ranges"})
+    _check_day(body["day"])
+    check("ranges" in body or "severity" in body)
+    if "severity" in body:
+        _check_int(body["severity"], low=0, high=100)
+    if "ranges" in body:
+        ranges = body["ranges"]
+        check(isinstance(ranges, list) and 1 <= len(ranges) <= 10)
+        for item in ranges:
+            _check_range(item, ecosystem)
+
+
+def _validate_withdrawal(body):
     _check_exact_keys(body, {"day"})
     _check_day(body["day"])
+
+
+def _validate_acceptances(body):
+    _check_exact_keys(body, {"deployment_id", "advisory_id", "day", "until"})
+    check(valid_id(body["deployment_id"]) and valid_id(body["advisory_id"]))
+    _check_day(body["day"])
+    _check_int(body["until"], low=body["day"])
 
 
 def _validate_scans(body):
@@ -247,6 +274,8 @@ _VALIDATORS = {
     "releases": _validate_releases,
     "advisories": _validate_advisories,
     "exploited": _validate_exploited,
+    "withdrawal": _validate_withdrawal,
+    "acceptances": _validate_acceptances,
     "scans": _validate_scans,
     "changes": _validate_changes,
     "plans": _validate_plans,
@@ -255,8 +284,10 @@ _VALIDATORS = {
 }
 
 
-def validate(action, body):
+def validate(action, body, ecosystem='plain'):
     """Validate the request body shape and static constraints for action."""
+    if action == "amendments":
+        return _validate_amendments(body, ecosystem)
     validator = _VALIDATORS.get(action)
     if validator is None:
         raise ValueError(f"unknown validation action: {action!r}")

@@ -8,7 +8,7 @@ from bisect import bisect_right
 from collections import defaultdict
 from functools import lru_cache
 
-from domain import contains
+from domain import accepted_until, contains
 from validation import version
 
 order = lru_cache(maxsize=16384)(version)
@@ -20,7 +20,8 @@ def inside(key, bounds):
 
 
 class Catalog:
-    def __init__(self, state):
+    def __init__(self, state, day):
+        self.day = day
         self.state = state
         self.available = {}
         for (eco, name), versions in state["releases"].items():
@@ -53,7 +54,8 @@ class Catalog:
                 self.classes[eco, name, text] = group.setdefault(signature, len(group))
         self.advisories = defaultdict(list)
         for aid, adv in state["advisories"].items():
-            self.advisories[adv["ecosystem"], adv["package"]].append((aid, adv))
+            if adv.get("withdrawn_day") is None:
+                self.advisories[adv["ecosystem"], adv["package"]].append((aid, adv))
 
 
 class Deployment:
@@ -146,7 +148,8 @@ class Deployment:
         if name in self.fixed:
             return []
         advisories = [adv for aid, adv in self.catalog.advisories[self.eco, name]
-                      if (self.did, aid) in self.catalog.state["open"]]
+                      if (self.did, aid) in self.catalog.state["open"] and
+                      accepted_until(self.catalog.state, self.did, aid, self.catalog.day) is None]
         options = sorted(self.options(name, budget, preferred, advisories),
                          key=lambda o: (o[0], o[2] != preferred))
         # First try a single additional slot, then allow a joint upgrade.
@@ -161,8 +164,8 @@ class Deployment:
         return []
 
 
-def resolve(state, slots, ranked):
-    catalog = Catalog(state)
+def resolve(state, slots, ranked, day):
+    catalog = Catalog(state, day)
     paid, deployments, upgrades = set(), {}, []
     for _, _, eco, name, preferred, ids in ranked:
         for did in ids:

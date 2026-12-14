@@ -4,6 +4,7 @@ from collections import defaultdict
 from functools import lru_cache
 
 from validation import version
+from domain import accepted_until
 from solver import resolve
 
 number = lru_cache(maxsize=8192)(version)
@@ -90,7 +91,8 @@ def eligible(state, did, day):
 def candidates(state, day):
     by_package = defaultdict(dict)
     for aid, advisory in state["advisories"].items():
-        by_package[package(advisory)][aid] = advisory
+        if advisory.get("withdrawn_day") is None:
+            by_package[package(advisory)][aid] = advisory
     runs = {}
     for did, dep in state["deployments"].items():
         if eligible(state, did, day):
@@ -98,7 +100,7 @@ def candidates(state, day):
 
     groups = defaultdict(dict)
     for (did, aid), exposure in state["open"].items():
-        if did in runs:
+        if did in runs and accepted_until(state, did, aid, day) is None:
             adv = state["advisories"][aid]
             groups[did, package(adv)][aid] = cost(adv, day, exposure["fix_by"])
 
@@ -137,7 +139,7 @@ def plan(state, body):
             ranked.append((-priority, ids[0], eco, name, target, ids))
         ranked.sort()
         if any(state.get("requirements", {}).values()):
-            return {**body, "upgrades": resolve(state, slots, ranked)}
+            return {**body, "upgrades": resolve(state, slots, ranked, day)}
         for _, _, eco, name, target, ids in ranked[:slots]:
             upgrades.extend({"deployment_id": did, "ecosystem": eco,
                              "package": name, "version": target} for did in ids)
