@@ -1,16 +1,47 @@
 """Two-time (valid-time as_of, transaction-time known) history for Exposure Stage 4."""
 from bisect import insort
-from collections import defaultdict
+from collections import OrderedDict, defaultdict
 import copy
+from functools import lru_cache
+
+from validation import version
+
+_MAX_CACHE_VIEWS = 8
+_MAX_CACHE_OPEN = 100000
 
 
 def _copy(value):
     return copy.deepcopy(value)
 
 
-def _domain_helpers():
+@lru_cache(maxsize=65536)
+def _ver(text, ecosystem):
+    return version(text, ecosystem)
+
+
+def _compile_ranges(ranges, ecosystem):
+    return tuple(
+        (
+            None if r["introduced"] is None else _ver(r["introduced"], ecosystem),
+            None if r["fixed"] is None else _ver(r["fixed"], ecosystem),
+        )
+        for r in ranges
+    )
+
+
+def _in_compiled(compiled_ranges, ver_key):
+    for lo, hi in compiled_ranges:
+        if lo is not None and ver_key < lo:
+            continue
+        if hi is not None and ver_key >= hi:
+            continue
+        return True
+    return False
+
+
+def _domain_fix_by():
     import domain
-    return domain.contains, domain._fix_by
+    return domain._fix_by
 
 
 def _new_history(s):
@@ -23,7 +54,8 @@ def _new_history(s):
         "advisories": {},
         "adv_by_pkg": defaultdict(list),
         "acceptances": defaultdict(list),
-        "view_cache": {},
+        "view_cache": OrderedDict(),
+        "view_cache_open": 0,
     }
 
 
@@ -40,26 +72,32 @@ def ensure(s):
 
 
 def _advisory_state_at(adv_entry, day, effective_known):
-    """Return (advisory_dict, filtered_timeline) as of (day, effective_known), or (None, None) if not published."""
+    """Return (advisory_dict, filtered_timeline, compiled_cur_ranges, range_changes) or Nones."""
     aid, eco, pkg, pub_day, pub_seq, pub_known, likelihood = adv_entry["meta"]
     if pub_day > day or pub_known > effective_known:
-        return None, None
+        return None, None, None, 0
     timeline = []
     cur_ranges = None
+    cur_compiled = None
     cur_sev = None
     amended_day = None
     withdrawn_day = None
+    range_changes = 0
     for ev in adv_entry["timeline"]:
-        ev_day, ev_seq, ev_known, kind, ranges, sev = ev
+        ev_day, ev_seq, ev_known, kind, ranges, compiled, sev = ev
         if ev_day > day or ev_known > effective_known:
             continue
         timeline.append(ev)
         if kind == "publish":
             cur_ranges = ranges
+            cur_compiled = compiled
             cur_sev = sev
+            range_changes += 1
         elif kind == "amend":
             if ranges is not None:
                 cur_ranges = ranges
+                cur_compiled = compiled
+                range_changes += 1
             if sev is not None:
                 cur_sev = sev
             amended_day = ev_day
@@ -83,34 +121,88 @@ def _advisory_state_at(adv_entry, day, effective_known):
         "amended_day": amended_day,
         "withdrawn_day": withdrawn_day,
     }
-    return record, timeline
+    return record, timeline, cur_compiled, range_changes
 
 
-def _eval_pair_exposure(dep_scans, adv_record, adv_timeline, pkg_key, contains_fn, fix_by_fn):
-    """Evaluate exposure (opened_day, fix_by) for one (deployment, advisory) at the end of the filtered timelines.
+def _build_pkg_series(dep_scans, pkg_key):
+    """Compress dep_scans for pkg_key into transitions (day, seq, ver_text_or_None) + last index per value."""
+    series = []
+    last_idx = {}
+    prev_ver = _SENTINEL
+    for ev_day, ev_seq, _, _, pkg_map in dep_scans:
+        ver_text = pkg_map.get(pkg_key)
+        if ver_text != prev_ver:
+            idx = len(series)
+            series.append((ev_day, ev_seq, ver_text))
+            last_idx[ver_text] = idx
+            prev_ver = ver_text
+    return series, last_idx
 
-    Returns {"opened_day": int, "fix_by": int} or None if not exposed at the end.
-    """
+
+_SENTINEL = object()
+
+
+def _eval_pair_from_series(
+    pkg_series,
+    last_idx,
+    adv_record,
+    adv_timeline,
+    cur_compiled,
+    range_changes,
+    fix_by_fn,
+    ver_match_cache,
+):
+    """Evaluate open exposure for one (deployment, advisory) using compressed per-package transitions."""
     if adv_record["withdrawn_day"] is not None:
         return None
-    last_ver = dep_scans[-1][4].get(pkg_key)
-    if last_ver is None or not contains_fn(adv_record, last_ver):
+    last_ver = pkg_series[-1][2]
+    if last_ver is None:
         return None
-    # Fast path: single scan and single publish event, already confirmed exposed at end.
-    if len(dep_scans) == 1 and len(adv_timeline) == 1:
-        opened_day = max(dep_scans[0][0], adv_timeline[0][0])
+
+    aid = adv_record["advisory_id"]
+    eco = adv_record["ecosystem"]
+
+    # Check whether the final installed version is covered (cached per (aid, ver_text)).
+    mkey = (aid, last_ver)
+    matched = ver_match_cache.get(mkey)
+    if matched is None:
+        matched = _in_compiled(cur_compiled, _ver(last_ver, eco))
+        ver_match_cache[mkey] = matched
+    if not matched:
+        return None
+
+    # Fast exact path when ranges never changed after publication (incl. severity-only amendments):
+    # find latest scan index with a non-matching version in O(|distinct versions of pkg on dep|).
+    if range_changes == 1:
+        pub_day = adv_timeline[0][0]
+        bad_idx = -1
+        for ver_text, idx in last_idx.items():
+            if idx <= bad_idx:
+                continue
+            if ver_text is None:
+                bad_idx = idx
+            else:
+                ck = (aid, ver_text)
+                ok = ver_match_cache.get(ck)
+                if ok is None:
+                    ok = _in_compiled(cur_compiled, _ver(ver_text, eco))
+                    ver_match_cache[ck] = ok
+                if not ok:
+                    bad_idx = idx
+        start_day = pkg_series[bad_idx + 1][0]
+        opened_day = pub_day if pub_day > start_day else start_day
         return {
             "opened_day": opened_day,
             "fix_by": fix_by_fn(adv_record["severity"], opened_day),
         }
 
-    eco = adv_record["ecosystem"]
+    # General exact two-pointer merge for amended advisories.
     si = 0
     ai = 0
-    ns = len(dep_scans)
+    ns = len(pkg_series)
     na = len(adv_timeline)
-    cur_ver = None
-    cur_ranges = None
+    cur_ver_key = None
+    cur_comp = None
     cur_sev = None
     cur_active = False
     opened_day = None
@@ -118,22 +210,22 @@ def _eval_pair_exposure(dep_scans, adv_record, adv_timeline, pkg_key, contains_f
     while si < ns or ai < na:
         use_scan = (
             ai >= na
-            or (si < ns and (dep_scans[si][0], dep_scans[si][1]) < (adv_timeline[ai][0], adv_timeline[ai][1]))
+            or (si < ns and (pkg_series[si][0], pkg_series[si][1]) < (adv_timeline[ai][0], adv_timeline[ai][1]))
         )
         if use_scan:
-            ev_day, _, _, _, pkg_map = dep_scans[si]
+            ev_day, _, ver_text = pkg_series[si]
             si += 1
-            cur_ver = pkg_map.get(pkg_key)
+            cur_ver_key = None if ver_text is None else _ver(ver_text, eco)
         else:
-            ev_day, _, _, kind, ranges, sev = adv_timeline[ai]
+            ev_day, _, _, kind, ranges, compiled, sev = adv_timeline[ai]
             ai += 1
             if kind == "publish":
-                cur_ranges = ranges
+                cur_comp = compiled
                 cur_sev = sev
                 cur_active = True
             elif kind == "amend":
-                if ranges is not None:
-                    cur_ranges = ranges
+                if compiled is not None:
+                    cur_comp = compiled
                 if sev is not None:
                     cur_sev = sev
             elif kind == "withdraw":
@@ -141,8 +233,8 @@ def _eval_pair_exposure(dep_scans, adv_record, adv_timeline, pkg_key, contains_f
 
         holds = (
             cur_active
-            and cur_ver is not None
-            and contains_fn({"ecosystem": eco, "ranges": cur_ranges}, cur_ver)
+            and cur_ver_key is not None
+            and _in_compiled(cur_comp, cur_ver_key)
         )
         if holds:
             if opened_day is None:
@@ -160,32 +252,40 @@ def _eval_pair_exposure(dep_scans, adv_record, adv_timeline, pkg_key, contains_f
 
 def _recompute_live_deployment(s, h, ident, live_day):
     """Correct live s['deployments'][ident] and live s['open'] for ident after a late scan."""
-    contains_fn, fix_by_fn = _domain_helpers()
+    fix_by_fn = _domain_fix_by()
     dep_scans = h["scans"][ident]
     latest_day, _, _, latest_pkg_list, latest_pkg_map = dep_scans[-1]
     dep = s["deployments"][ident]
     dep["packages"] = _copy(latest_pkg_list)
     dep["last_scan_day"] = latest_day
 
-    # Remove old live open exposures for this deployment.
     stale_keys = [key for key in s["open"] if key[0] == ident]
     for key in stale_keys:
         del s["open"][key]
 
-    # Collect every package key this deployment has ever run in its scans.
-    seen_pkgs = set()
-    for _, _, _, _, pkg_map in dep_scans:
-        seen_pkgs.update(pkg_map.keys())
-
-    for pkg_key in seen_pkgs:
-        if pkg_key not in latest_pkg_map:
+    ver_match_cache = {}
+    for pkg_key in latest_pkg_map:
+        adv_ids = h["adv_by_pkg"].get(pkg_key)
+        if not adv_ids:
             continue
-        for aid in h["adv_by_pkg"].get(pkg_key, ()):
+        pkg_series, last_idx = _build_pkg_series(dep_scans, pkg_key)
+        for aid in adv_ids:
             adv_entry = h["advisories"][aid]
-            adv_rec, adv_tl = _advisory_state_at(adv_entry, live_day, live_day)
+            adv_rec, adv_tl, cur_compiled, range_changes = _advisory_state_at(
+                adv_entry, live_day, live_day
+            )
             if adv_rec is None:
                 continue
-            exp = _eval_pair_exposure(dep_scans, adv_rec, adv_tl, pkg_key, contains_fn, fix_by_fn)
+            exp = _eval_pair_from_series(
+                pkg_series,
+                last_idx,
+                adv_rec,
+                adv_tl,
+                cur_compiled,
+                range_changes,
+                fix_by_fn,
+                ver_match_cache,
+            )
             if exp is not None:
                 s["open"][(ident, aid)] = exp
 
@@ -235,11 +335,12 @@ def record(s, action, ident, body):
             {"introduced": item["introduced"], "fixed": item["fixed"]}
             for item in body["ranges"]
         ]
+        compiled = _compile_ranges(ranges, eco)
         sev = body["severity"]
         lik = body["likelihood"]
         h["advisories"][aid] = {
             "meta": (aid, eco, pkg, ev_day, seq, known_day, lik),
-            "timeline": [(ev_day, seq, known_day, "publish", ranges, sev)],
+            "timeline": [(ev_day, seq, known_day, "publish", ranges, compiled, sev)],
             "exploited": None,
         }
         h["adv_by_pkg"][(eco, pkg)].append(aid)
@@ -253,21 +354,23 @@ def record(s, action, ident, body):
     elif action == "amendments":
         adv_entry = h["advisories"].get(ident)
         if adv_entry is not None:
-            ranges = (
-                [
+            eco = adv_entry["meta"][1]
+            if "ranges" in body:
+                ranges = [
                     {"introduced": item["introduced"], "fixed": item["fixed"]}
                     for item in body["ranges"]
                 ]
-                if "ranges" in body
-                else None
-            )
+                compiled = _compile_ranges(ranges, eco)
+            else:
+                ranges = None
+                compiled = None
             sev = body.get("severity")
-            adv_entry["timeline"].append((ev_day, seq, known_day, "amend", ranges, sev))
+            adv_entry["timeline"].append((ev_day, seq, known_day, "amend", ranges, compiled, sev))
 
     elif action == "withdrawal":
         adv_entry = h["advisories"].get(ident)
         if adv_entry is not None:
-            adv_entry["timeline"].append((ev_day, seq, known_day, "withdraw", None, None))
+            adv_entry["timeline"].append((ev_day, seq, known_day, "withdraw", None, None, None))
 
     elif action == "acceptances":
         key = (body["deployment_id"], body["advisory_id"])
@@ -275,6 +378,20 @@ def record(s, action, ident, body):
 
     h["version"] += 1
     h["view_cache"].clear()
+    h["view_cache_open"] = 0
+
+
+def _cache_put(h, cache_key, view):
+    cache = h["view_cache"]
+    open_count = len(view["open"])
+    while cache and (
+        len(cache) >= _MAX_CACHE_VIEWS
+        or h["view_cache_open"] + open_count > _MAX_CACHE_OPEN
+    ):
+        _, evicted = cache.popitem(last=False)
+        h["view_cache_open"] -= len(evicted["open"])
+    cache[cache_key] = view
+    h["view_cache_open"] += open_count
 
 
 def at(s, day, known=None):
@@ -299,20 +416,25 @@ def at(s, day, known=None):
     cache_key = (day, effective_known)
     cached = h["view_cache"].get(cache_key)
     if cached is not None:
+        h["view_cache"].move_to_end(cache_key)
         return cached
 
-    contains_fn, fix_by_fn = _domain_helpers()
+    fix_by_fn = _domain_fix_by()
 
     # 1. Reconstruct advisories as of (day, effective_known).
     advisories = {}
     active_adv_by_pkg = defaultdict(list)
     for aid, adv_entry in h["advisories"].items():
-        adv_rec, adv_tl = _advisory_state_at(adv_entry, day, effective_known)
+        adv_rec, adv_tl, cur_compiled, range_changes = _advisory_state_at(
+            adv_entry, day, effective_known
+        )
         if adv_rec is None:
             continue
         advisories[aid] = adv_rec
         if adv_rec["withdrawn_day"] is None:
-            active_adv_by_pkg[(adv_rec["ecosystem"], adv_rec["package"])].append((aid, adv_rec, adv_tl))
+            active_adv_by_pkg[(adv_rec["ecosystem"], adv_rec["package"])].append(
+                (aid, adv_rec, adv_tl, cur_compiled, range_changes)
+            )
 
     # 2. Reconstruct deployments and open exposures as of (day, effective_known).
     deployments = {}
@@ -320,6 +442,7 @@ def at(s, day, known=None):
     base_deps = h["base"]
     all_scans = h["scans"]
     all_changes = h["changes"]
+    ver_match_cache = {}
 
     for did, base_dep in base_deps.items():
         crit = base_dep["criticality"]
@@ -349,9 +472,17 @@ def at(s, day, known=None):
                 candidates = active_adv_by_pkg.get(pkg_key)
                 if not candidates:
                     continue
-                for aid, adv_rec, adv_tl in candidates:
-                    exp = _eval_pair_exposure(
-                        dep_scans, adv_rec, adv_tl, pkg_key, contains_fn, fix_by_fn
+                pkg_series, last_idx = _build_pkg_series(dep_scans, pkg_key)
+                for aid, adv_rec, adv_tl, cur_compiled, range_changes in candidates:
+                    exp = _eval_pair_from_series(
+                        pkg_series,
+                        last_idx,
+                        adv_rec,
+                        adv_tl,
+                        cur_compiled,
+                        range_changes,
+                        fix_by_fn,
+                        ver_match_cache,
                     )
                     if exp is not None:
                         open_exposures[(did, aid)] = exp
@@ -388,7 +519,5 @@ def at(s, day, known=None):
         "deployments": deployments,
         "open": open_exposures,
     }
-    if len(h["view_cache"]) >= 32:
-        h["view_cache"].clear()
-    h["view_cache"][cache_key] = view
+    _cache_put(h, cache_key, view)
     return view

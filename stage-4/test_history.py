@@ -1,4 +1,6 @@
 """Unit tests for Stage 4 two-time history (history.ensure, history.record, history.at)."""
+import random
+import time
 import unittest
 
 import domain
@@ -328,6 +330,175 @@ class TwoTimeHistoryTests(unittest.TestCase):
         self.assertEqual(ex10["via"], ["libz"])
         self.assertEqual(ex10["accepted_until"], 20)
         self.assertFalse(ex10["overdue"])
+
+    def test_high_volume_alternating_scans_latency_and_bounded_cache(self):
+        s = {
+            "day": 0,
+            "deployments": {
+                str(i): {
+                    "deployment_id": str(i),
+                    "team_id": "t1",
+                    "criticality": 3,
+                    "windows": [0],
+                    "packages": [],
+                    "last_scan_day": None,
+                }
+                for i in range(100)
+            },
+            "releases": {("plain", "p"): {"1.0.0": 0, "1.0.1": 0}},
+            "requirements": {},
+            "advisories": {},
+            "open": {},
+            "yanked": set(),
+            "freezes": {},
+            "acceptances": {},
+        }
+        history.ensure(s)
+        for i in range(300):
+            domain.apply(
+                s,
+                "advisories",
+                "",
+                {
+                    "advisory_id": f"A{i}",
+                    "package": "p",
+                    "ranges": [{"introduced": "1.0.0", "fixed": f"2.0.{i}"}],
+                    "severity": 80,
+                    "likelihood": 100,
+                    "day": 0,
+                },
+            )
+        for d in range(100):
+            for i in range(100):
+                history.record(
+                    s,
+                    "scans",
+                    str(i),
+                    {"day": d, "packages": [{"package": "p", "version": f"1.0.{(i + d) % 2}"}]},
+                )
+            s["day"] = d
+
+        t0 = time.perf_counter()
+        view = history.at(s, 98, 99)
+        sm = domain.summary(view)
+        elapsed = time.perf_counter() - t0
+        self.assertEqual(sm["open_exposures"], 30000)
+        self.assertEqual(sm["risk"], 36000000)
+        self.assertLess(elapsed, 0.5, f"cold history.at(98, 99)+summary too slow: {elapsed:.3f}s")
+
+        # Repeated queries at distinct days must keep view_cache bounded by _MAX_CACHE_OPEN.
+        for d in range(90, 98):
+            history.at(s, d, 99)
+        h = s["_history"]
+        self.assertLessEqual(h["view_cache_open"], history._MAX_CACHE_OPEN)
+        self.assertLessEqual(len(h["view_cache"]), history._MAX_CACHE_VIEWS)
+
+    def test_randomized_oracle_equivalence_with_late_scans_and_amendments(self):
+        rng = random.Random(404)
+        s = _state()
+        vers = ["1.0.0", "1.1.0", "1.2.0", "2.0.0"]
+        for v in vers:
+            _apply(s, "releases", "", {"package": "p", "version": v, "day": 0})
+        # Record exact event log for brute-force oracle: (day, seq, known_day, action, ident, body)
+        log = []
+        seq = 0
+        published = set()
+        withdrawn = set()
+        for step in range(45):
+            cur_high = s["day"]
+            day = cur_high + rng.choice([0, 0, 1, 2])
+            choice = rng.choice(["scan", "scan", "late_scan", "adv", "amend_sev", "amend_rng", "withdraw"])
+            if choice == "adv" and len(published) < 4:
+                aid = f"A{len(published)}"
+                lo = rng.choice([None, "1.0.0", "1.1.0"])
+                hi = rng.choice([None, "1.2.0", "2.0.0"])
+                body = {
+                    "advisory_id": aid,
+                    "package": "p",
+                    "ranges": [{"introduced": lo, "fixed": hi}],
+                    "severity": rng.choice([30, 55, 80, 95]),
+                    "likelihood": 100,
+                    "day": day,
+                }
+                known = max(cur_high, day)
+                _apply(s, "advisories", "", body)
+                log.append((day, seq, known, "advisories", "", body))
+                seq += 1
+                published.add(aid)
+            elif choice in ("amend_sev", "amend_rng") and (published - withdrawn):
+                aid = rng.choice(sorted(published - withdrawn))
+                body = {"day": day}
+                if choice == "amend_sev":
+                    body["severity"] = rng.choice([30, 55, 80, 95])
+                else:
+                    lo = rng.choice([None, "1.0.0", "1.1.0"])
+                    hi = rng.choice([None, "1.2.0", "2.0.0"])
+                    body["ranges"] = [{"introduced": lo, "fixed": hi}]
+                known = max(cur_high, day)
+                _apply(s, "amendments", aid, body)
+                log.append((day, seq, known, "amendments", aid, body))
+                seq += 1
+            elif choice == "withdraw" and (published - withdrawn) and rng.random() < 0.3:
+                aid = rng.choice(sorted(published - withdrawn))
+                body = {"day": day}
+                known = max(cur_high, day)
+                _apply(s, "withdrawal", aid, body)
+                log.append((day, seq, known, "withdrawal", aid, body))
+                seq += 1
+                withdrawn.add(aid)
+            else:
+                scan_day = max(0, cur_high - rng.randint(1, 14)) if choice == "late_scan" and cur_high > 0 else day
+                v = rng.choice(vers + [None])
+                pkgs = [] if v is None else [{"package": "p", "version": v}]
+                body = {"day": scan_day, "packages": pkgs}
+                known = max(cur_high, scan_day)
+                _apply(s, "scans", "d1", body)
+                log.append((scan_day, seq, known, "scans", "d1", body))
+                seq += 1
+
+        def oracle(as_of, known):
+            evs = sorted(
+                (e for e in log if e[0] <= as_of and e[2] <= known),
+                key=lambda e: (e[0], e[1]),
+            )
+            cur_v = None
+            advs = {}
+            opened = {}
+            for ev_day, _, _, act, ident, body in evs:
+                if act == "scans":
+                    cur_v = body["packages"][0]["version"] if body["packages"] else None
+                elif act == "advisories":
+                    advs[body["advisory_id"]] = {
+                        "ecosystem": "plain",
+                        "ranges": body["ranges"],
+                        "severity": body["severity"],
+                        "withdrawn": False,
+                    }
+                elif act == "amendments":
+                    if "ranges" in body:
+                        advs[ident]["ranges"] = body["ranges"]
+                    if "severity" in body:
+                        advs[ident]["severity"] = body["severity"]
+                elif act == "withdrawal":
+                    advs[ident]["withdrawn"] = True
+                for aid, a in advs.items():
+                    holds = (not a["withdrawn"]) and (cur_v is not None) and domain.contains(a, cur_v)
+                    if holds and aid not in opened:
+                        opened[aid] = ev_day
+                    elif not holds and aid in opened:
+                        del opened[aid]
+            return {
+                ("d1", aid): {"opened_day": od, "fix_by": domain._fix_by(advs[aid]["severity"], od)}
+                for aid, od in opened.items()
+            }
+
+        # Verify live state AND sampled (as_of, known) grid against brute-force oracle!
+        self.assertEqual(s["open"], oracle(s["day"], s["day"]))
+        for k in range(0, s["day"] + 1, max(1, s["day"] // 6)):
+            for d in range(0, k + 1, max(1, k // 4 or 1)):
+                got = history.at(s, d, known=k)["open"]
+                want = oracle(d, k)
+                self.assertEqual(got, want, f"mismatch at as_of={d}, known={k}")
 
 
 if __name__ == "__main__":
