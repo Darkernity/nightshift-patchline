@@ -1,0 +1,11 @@
+*
+!server.py
+!service.py
+!planner.py
+!domain.py
+!validation.py
+!versions.py
+!dashboard.html
+!history.py
+!dependencies.py
+!solver.py
