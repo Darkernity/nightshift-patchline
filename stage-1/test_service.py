@@ -950,6 +950,187 @@ class ExposureServiceTest(unittest.TestCase):
         st, _, _, _ = self.scan("d1", 2, [{"package": "libz", "version": "1.20.0"}])
         self.assertEqual(st, 200)
 
+    def test_http_framing_chunked_keepalive_and_json_strictness(self):
+        # Duplicate JSON keys and NaN/Infinity must be 422 validation_failed.
+        for bad_raw in (
+            b'{"package":"libz","version":"1.0.0","day":1,"day":2}',
+            b'{"package":"libz","version":"1.0.0","day":NaN}',
+            b'{"package":"libz","version":"1.0.0","day":Infinity}',
+        ):
+            st, body, _, _ = self.client.req(
+                "POST",
+                "/releases",
+                token=self.feed,
+                body=bad_raw,
+                key=self.next_key("badjson"),
+                extra_headers={"Content-Type": "application/json"},
+            )
+            self.assertError(st, body, 422, "validation_failed")
+
+        # Valid chunked Transfer-Encoding POST /releases.
+        payload = json.dumps({"package": "libz", "version": "1.0.0", "day": 1}).encode("utf-8")
+        part1, part2 = payload[:12], payload[12:]
+        chunked = (
+            f"{len(part1):x}\r\n".encode("ascii")
+            + part1
+            + b"\r\n"
+            + f"{len(part2):x}\r\n".encode("ascii")
+            + part2
+            + b"\r\n0\r\n\r\n"
+        )
+        st, body, _, _ = self.client.req(
+            "POST",
+            "/releases",
+            token=self.feed,
+            body=chunked,
+            key="chunked-rel-1",
+            extra_headers={
+                "Content-Type": "application/json",
+                "Transfer-Encoding": "chunked",
+            },
+        )
+        self.assertEqual(st, 201)
+        self.assertEqual(body["release"]["version"], "1.0.0")
+
+        # HTTP/1.1 keep-alive connection reuse across multiple statuses (200, 422, 201).
+        parsed = urlparse(BASE_URL)
+        conn_cls = (
+            http.client.HTTPSConnection
+            if parsed.scheme == "https"
+            else http.client.HTTPConnection
+        )
+        conn = conn_cls(
+            parsed.hostname or "localhost",
+            parsed.port or (443 if parsed.scheme == "https" else 80),
+            timeout=10,
+        )
+        try:
+            conn.request("GET", "/health")
+            r1 = conn.getresponse()
+            r1.read()
+            self.assertEqual(r1.status, 200)
+
+            conn.request(
+                "POST",
+                "/releases",
+                body=b"{bad",
+                headers={
+                    "Authorization": f"Bearer {self.feed}",
+                    "Idempotency-Key": "ka-bad",
+                    "Content-Type": "application/json",
+                },
+            )
+            r2 = conn.getresponse()
+            b2 = json.loads(r2.read().decode("utf-8"))
+            self.assertError(r2.status, b2, 422, "validation_failed")
+
+            good = json.dumps({"package": "libz", "version": "1.1.0", "day": 1}).encode("utf-8")
+            conn.request(
+                "POST",
+                "/releases",
+                body=good,
+                headers={
+                    "Authorization": f"Bearer {self.feed}",
+                    "Idempotency-Key": "ka-good",
+                    "Content-Type": "application/json",
+                },
+            )
+            r3 = conn.getresponse()
+            b3 = json.loads(r3.read().decode("utf-8"))
+            self.assertEqual(r3.status, 201)
+            self.assertEqual(b3["release"]["version"], "1.1.0")
+        finally:
+            conn.close()
+
+    def test_special_ids_max_lengths_and_planner_tradeoffs(self):
+        # Test max-length (64-char) IDs with all allowed chars [A-Za-z0-9_.:-] and 64-char package.
+        tid = "T_1.:-" + ("a" * 58)
+        did = "D_1.:-" + ("b" * 58)
+        aid1 = "A_1.:-" + ("c" * 58)
+        aid2 = "A_2.:-" + ("d" * 58)
+        pkg = "p0-" + ("z" * 61)
+        self.assertEqual(len(tid), 64)
+        self.assertEqual(len(did), 64)
+        self.assertEqual(len(aid1), 64)
+        self.assertEqual(len(pkg), 64)
+
+        st, _, _, _ = self.client.req(
+            "POST",
+            "/_test/reset",
+            body={
+                "teams": [{"team_id": tid, "token": "tok-spec-t"}],
+                "deployments": [
+                    {"deployment_id": did, "team_id": tid, "criticality": 4, "windows": [2]}
+                ],
+                "feed_token": self.feed,
+                "scanner_token": self.scanner,
+                "ops_token": self.ops,
+            },
+        )
+        self.assertEqual(st, 204)
+
+        for ver in ("1.0.0", "1.1.0", "1.2.0"):
+            self.assertEqual(self.release(pkg, ver, 0)[0], 201)
+        # aid1 affects [1.0.0, 1.1.0) (sev 20); aid2 affects [1.1.0, 1.2.0) (sev 90).
+        self.assertEqual(
+            self.advisory(aid1, pkg, [{"introduced": "1.0.0", "fixed": "1.1.0"}], 20, 100, 0)[0],
+            201,
+        )
+        self.assertEqual(
+            self.advisory(aid2, pkg, [{"introduced": "1.1.0", "fixed": "1.2.0"}], 90, 500, 0)[0],
+            201,
+        )
+        self.assertEqual(self.scan(did, 0, [{"package": pkg, "version": "1.0.0"}])[0], 200)
+
+        # Percent-encoded path id and after cursor work cleanly.
+        encoded_did = did.replace(":", "%3A")
+        st, body, _, _ = self.client.req("GET", f"/deployments/{encoded_did}", token="tok-spec-t")
+        self.assertEqual(st, 200)
+        self.assertEqual(body["deployment"]["deployment_id"], did)
+
+        # Day 2 is in windows [2]: planner must pick 1.2.0 (closes aid1 and avoids aid2), not 1.1.0.
+        st, body, _, _ = self.client.req(
+            "POST",
+            "/plans",
+            token=self.ops,
+            body={"day": 2, "slots": 5},
+            key=self.next_key("p-clean"),
+        )
+        self.assertEqual(st, 201)
+        self.assertEqual(
+            body["plan"]["upgrades"],
+            [{"deployment_id": did, "package": pkg, "version": "1.2.0"}],
+        )
+
+        # Change windows to [5] on day 3 -> day 9 (9%7==2) is no longer eligible; day 12 (12%7==5) is!
+        st, _, _, _ = self.client.req(
+            "POST",
+            f"/deployments/{did}/changes",
+            token=self.ops,
+            body={"day": 3, "windows": [5]},
+            key=self.next_key("chg-win"),
+        )
+        self.assertEqual(st, 200)
+        st, body, _, _ = self.client.req(
+            "POST",
+            "/plans",
+            token=self.ops,
+            body={"day": 9, "slots": 5},
+            key=self.next_key("p-miss"),
+        )
+        self.assertEqual(st, 201)
+        self.assertEqual(body["plan"]["upgrades"], [])
+
+        st, body, _, _ = self.client.req(
+            "POST",
+            "/plans",
+            token=self.ops,
+            body={"day": 12, "slots": 5},
+            key=self.next_key("p-hit"),
+        )
+        self.assertEqual(st, 201)
+        self.assertEqual(len(body["plan"]["upgrades"]), 1)
+
 
 if __name__ == "__main__":
     unittest.main()
