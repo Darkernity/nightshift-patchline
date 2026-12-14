@@ -1,4 +1,4 @@
-"""Request and primitive validation for Exposure Stage 2."""
+"""Request and primitive validation for Exposure Stage 3."""
 import re
 
 from versions import ECOSYSTEMS, Error, check, version
@@ -81,6 +81,19 @@ def _check_range(obj, ecosystem):
         check(v_intro < v_fixed)
 
 
+def _check_requires(value, release_package, ecosystem):
+    check(isinstance(value, list) and len(value) <= 10)
+    seen = set()
+    for req in value:
+        _check_exact_keys(req, {"package", "range"})
+        pkg = req["package"]
+        _check_package(pkg)
+        check(pkg != release_package)
+        check(pkg not in seen)
+        seen.add(pkg)
+        _check_range(req["range"], ecosystem)
+
+
 def _validate_reset(body):
     _check_exact_keys(
         body,
@@ -137,11 +150,18 @@ def _validate_tokens(body):
 
 
 def _validate_releases(body):
-    _check_keys_with_optional(body, {"package", "version", "day"}, {"ecosystem"})
+    _check_keys_with_optional(
+        body,
+        {"package", "version", "day"},
+        {"ecosystem", "requires"},
+    )
     eco = _check_ecosystem(body)
-    _check_package(body["package"])
+    pkg = body["package"]
+    _check_package(pkg)
     version(body["version"], eco)
     _check_day(body["day"])
+    if "requires" in body:
+        _check_requires(body["requires"], pkg, eco)
 
 
 def _validate_advisories(body):
