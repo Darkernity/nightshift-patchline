@@ -6,3 +6,6 @@
 !validation.py
 !versions.py
 !dashboard.html
+!history.py
+!dependencies.py
+!solver.py

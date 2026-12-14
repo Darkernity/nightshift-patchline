@@ -4,6 +4,7 @@ from collections import defaultdict
 from functools import lru_cache
 
 from validation import version
+from solver import resolve
 
 number = lru_cache(maxsize=8192)(version)
 
@@ -135,6 +136,8 @@ def plan(state, body):
             ids = sorted(did for _, did in members)
             ranked.append((-priority, ids[0], eco, name, target, ids))
         ranked.sort()
+        if any(state.get("requirements", {}).values()):
+            return {**body, "upgrades": resolve(state, slots, ranked)}
         for _, _, eco, name, target, ids in ranked[:slots]:
             upgrades.extend({"deployment_id": did, "ecosystem": eco,
                              "package": name, "version": target} for did in ids)
