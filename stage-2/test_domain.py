@@ -1,7 +1,8 @@
-"""Domain tests and independent validation gates for Exposure stage 1."""
+"""Domain tests and independent validation gates for Exposure stage 2."""
 import copy
 import unittest
 
+import validation
 from validation import Error, check, valid_id, validate, version
 import domain
 import planner
@@ -31,6 +32,8 @@ def empty_state():
         "releases": {},
         "advisories": {},
         "open": {},
+        "yanked": set(),
+        "freezes": {},
     }
 
 
@@ -45,6 +48,7 @@ def add_deployment(s, deployment_id, team_id="t1", criticality=3,
         "last_scan_day": None,
     }
     s["deployments"][deployment_id] = record
+    s.setdefault("freezes", {})[deployment_id] = []
     return record
 
 
@@ -409,37 +413,394 @@ class ValidationGate(unittest.TestCase):
             self.assertValidationError("tokens", bad_body)
 
 
+    def test_ecosystems_collection_and_version_keys(self):
+        self.assertEqual(set(validation.ECOSYSTEMS),
+                         {"plain", "wren", "heron", "crane"})
+        for bad_eco in ("rust", "Plain", "", None, 1):
+            with self.assertRaises(Error, msg=repr(bad_eco)) as caught:
+                version("1.0.0", bad_eco)
+            self.assertEqual(caught.exception.status, 422)
+            self.assertEqual(caught.exception.code, "validation_failed")
+        self.assertEqual(version("1.2.3"), version("1.2.3", "plain"))
+        self.assertEqual(version("1.2.3"), (1, 2, 3))
+        samples = (
+            ("plain", "1.2.3"),
+            ("wren", "1.4.0-rc.2+exp.7"),
+            ("heron", "1!0.3rc1"),
+            ("crane", "2:0.9~rc1-1"),
+        )
+        for ecosystem, text in samples:
+            key = version(text, ecosystem)
+            self.assertEqual(hash(key), hash(version(text, ecosystem)))
+            table = {key: text}
+            self.assertEqual(table[version(text, ecosystem)], text)
+        for ecosystem in ("plain", "wren", "heron", "crane"):
+            for text in (None, 5, True, []):
+                with self.assertRaises(Error, msg=(ecosystem, text)) as caught:
+                    version(text, ecosystem)
+                self.assertEqual(caught.exception.status, 422)
+                self.assertEqual(caught.exception.code, "validation_failed")
+
+    def test_wren_versions(self):
+        valid = (
+            "1.4.0", "1.4.0-rc.2", "1.4.0+exp.7", "1.4.0-rc.2+exp.7",
+            "0.0.0", "1.0.0-0", "1.0.0-10", "1.0.0-alpha-1.2+exp.7",
+            "999999999.999999999.999999999", "1.0.0-" + "a" * 58,
+        )
+        for text in valid:
+            key = version(text, "wren")
+            hash(key)
+        invalid = (
+            "", "1", "1.4", "1.4.0.0", "01.0.0", "1.04.0", "1.4.0-",
+            "1.4.0+", "1.4.0-a..b", "1.4.0-.a", "1.4.0-a.", "1.4.0-01",
+            "1.4.0-00", "1.4.0-a_b", "1.4.0-a b", "1.4.0-", "1.4.0\n",
+            "1.0.0-" + "a" * 59, "1000000000.0.0",
+        )
+        for text in invalid:
+            with self.assertRaises(Error, msg=repr(text)) as caught:
+                version(text, "wren")
+            self.assertEqual(caught.exception.status, 422)
+        self.assertLess(version("1.0.0-alpha", "wren"),
+                        version("1.0.0", "wren"))
+        self.assertLess(version("1.0.0-zzz", "wren"),
+                        version("1.0.0", "wren"))
+        self.assertLess(version("1.0.0", "wren"),
+                        version("1.0.1-alpha", "wren"))
+        self.assertLess(version("1.0.0-2", "wren"),
+                        version("1.0.0-10", "wren"))
+        self.assertGreater(version("1.0.0-2", "wren"),
+                           version("1.0.0-1a", "wren"))
+        self.assertGreater(version("1.0.0-0", "wren"),
+                           version("1.0.0-a", "wren"))
+        self.assertLess(version("1.0.0-alpha", "wren"),
+                        version("1.0.0-beta", "wren"))
+        self.assertLess(version("1.0.0-alpha", "wren"),
+                        version("1.0.0-alpha.1", "wren"))
+        self.assertLess(version("1.0.0-1", "wren"),
+                        version("1.0.0-1.0", "wren"))
+        self.assertEqual(version("1.4.0+exp.7", "wren"),
+                         version("1.4.0+exp.7", "wren"))
+        self.assertEqual(version("1.4.0+aaa", "wren"),
+                         version("1.4.0+zzz", "wren"))
+        self.assertEqual(version("1.4.0-rc.2+aaa", "wren"),
+                         version("1.4.0-rc.2+zzz", "wren"))
+        self.assertEqual(hash(version("1.4.0+aaa", "wren")),
+                         hash(version("1.4.0+zzz", "wren")))
+        self.assertLess(version("1.4.0-rc.2+zzz", "wren"),
+                        version("1.4.0+aaa", "wren"))
+
+    def test_heron_versions(self):
+        valid = (
+            "2.0", "1.4.2", "1!0.3", "2.0rc1", "2.0.post3", "3.1.dev0",
+            "1.2.3.4.5", "10!2.0a10", "0.0.dev0", "1.0.post0",
+            "1!0.0.0.0.0b0", "0.0a0", "2", "1!2",
+        )
+        for text in valid:
+            key = version(text, "heron")
+            hash(key)
+        invalid = (
+            "", "2.0-1", "2.0alpha", "2.0a", "2.0rc", "2.0.post",
+            "2.0.dev", "2.0a1.post2", "2.0post1", "01!1.0", "1!01.0",
+            "1.0rc01", "1.0.post01", "1.2.3.4.5.6", "1..2", ".1.2",
+            "1.2.", "1!2.0!", "V1.0", "1.0.0.0.0.0a0",
+            "1!" + "1.111111111.222222222.333333333.444444444.555555555.post123456789",
+        )
+        for text in invalid:
+            with self.assertRaises(Error, msg=repr(text)) as caught:
+                version(text, "heron")
+            self.assertEqual(caught.exception.status, 422)
+        self.assertLess(version("0.0", "heron"), version("1!0.0", "heron"))
+        self.assertEqual(version("2.0", "heron"), version("2.0.0", "heron"))
+        self.assertEqual(version("2", "heron"), version("2.0", "heron"))
+        self.assertEqual(version("2.0", "heron"),
+                         version("2.0.0.0.0", "heron"))
+        self.assertEqual(hash(version("2.0", "heron")),
+                         hash(version("2.0.0", "heron")))
+        self.assertLess(version("1.9", "heron"), version("1.10", "heron"))
+        self.assertLess(version("1.2.3.4", "heron"),
+                        version("1.2.3.4.5", "heron"))
+        self.assertLess(version("1.2.3.4", "heron"),
+                        version("1.2.3.4.1", "heron"))
+        chain = ("1.0.dev0", "1.0a0", "1.0b0", "1.0rc0", "1.0",
+                 "1.0.post0")
+        for older, newer in zip(chain, chain[1:]):
+            self.assertLess(version(older, "heron"),
+                            version(newer, "heron"),
+                            (older, newer))
+        for prefix in ("1.0a", "1.0b", "1.0rc", "1.0.dev", "1.0.post"):
+            self.assertLess(version(prefix + "2", "heron"),
+                            version(prefix + "10", "heron"))
+        self.assertLess(version("1.0.post9", "heron"),
+                        version("1.1.dev0", "heron"))
+        self.assertLess(version("1.0a9", "heron"),
+                        version("1.0.1.dev0", "heron"))
+
+    def test_crane_versions(self):
+        valid = (
+            "1.2", "1.2-3", "2:0.9~rc1-1", "1.10+dfsg.1", "0.0",
+            "01.002-0003", "1.2-~", "1:2.3.4+foo~bar-baz", "1..2",
+            "1.2-" + "a" * 60,
+        )
+        for text in valid:
+            key = version(text, "crane")
+            hash(key)
+        invalid = (
+            "", "a1.2", "-1.2", "1.2-", "1.2_3", "1:2:3", "1.2-3-4",
+            "1.2--3", "1.3.1234567890", "1234567890.1", ":1.2",
+            "1.2-1234567890", "1234567890:0.1", "1.2\n",
+            "1." + "0a" * 35,
+        )
+        for text in invalid:
+            with self.assertRaises(Error, msg=repr(text)) as caught:
+                version(text, "crane")
+            self.assertEqual(caught.exception.status, 422)
+        self.assertLess(version("0.9", "crane"), version("2:0.1", "crane"))
+        self.assertLess(version("2:999", "crane"), version("10:0", "crane"))
+        self.assertEqual(version("1.2", "crane"), version("1.2-0", "crane"))
+        self.assertEqual(version("1.010", "crane"), version("1.10", "crane"))
+        self.assertEqual(version("01.2", "crane"), version("1.2", "crane"))
+        self.assertEqual(version("1.0a", "crane"), version("1.0a0", "crane"))
+        self.assertEqual(hash(version("1.2", "crane")),
+                         hash(version("1.2-0", "crane")))
+        self.assertLess(version("1.2-2", "crane"), version("1.2-10", "crane"))
+        self.assertLess(version("1.2-9", "crane"), version("1.3-0", "crane"))
+        self.assertLess(version("1.2-1a", "crane"), version("1.2-1b", "crane"))
+        self.assertLess(version("1.0~", "crane"), version("1.0", "crane"))
+        self.assertLess(version("1.0", "crane"), version("1.0a", "crane"))
+        self.assertLess(version("1.0a", "crane"), version("1.0.", "crane"))
+        self.assertLess(version("1.0.", "crane"), version("1.0+", "crane"))
+        self.assertLess(version("1.0~", "crane"), version("1.0a", "crane"))
+        self.assertLess(version("1.0~~a", "crane"), version("1.0~a", "crane"))
+        self.assertLess(version("1.0alpha", "crane"),
+                        version("1.0beta", "crane"))
+        self.assertLess(version("1.0~rc1", "crane"), version("1.0", "crane"))
+
+    def test_ecosystem_body_validation(self):
+        valid_releases = (
+            {"package": "libz", "version": "1.2.3", "day": 0},
+            {"ecosystem": "plain", "package": "libz",
+             "version": "1.2.3", "day": 0},
+            {"ecosystem": "wren", "package": "libz",
+             "version": "1.4.0-rc.2+exp.7", "day": 3},
+            {"ecosystem": "heron", "package": "libz",
+             "version": "1!0.3rc1", "day": 3},
+            {"ecosystem": "crane", "package": "libz",
+             "version": "2:0.9~rc1-1", "day": 3},
+        )
+        for body in valid_releases:
+            self.assertIsNone(validate("releases", body))
+        for ecosystem in (None, "", "rust", "Plain", "PLAIN", "wren ", 1):
+            self.assertValidationError("releases", {
+                "ecosystem": ecosystem, "package": "libz",
+                "version": "1.0.0", "day": 0,
+            })
+        for ecosystem, text in (
+            ("plain", "1.4.0-rc.2"), ("plain", "2.0"),
+            ("wren", "1.4"), ("wren", "2.0"),
+            ("wren", "1.4.0-rc.02"), ("heron", "1.2-3"),
+            ("heron", "2.0alpha"), ("crane", "a1.2"),
+            ("crane", "1.2-3-4"),
+        ):
+            self.assertValidationError("releases", {
+                "ecosystem": ecosystem, "package": "libz",
+                "version": text, "day": 0,
+            })
+
+        valid_advisories = (
+            {
+                "advisory_id": "A1", "ecosystem": "wren",
+                "package": "libz",
+                "ranges": [{"introduced": "1.0.0-rc.1",
+                            "fixed": "1.0.0"}],
+                "severity": 10, "likelihood": 10, "day": 0,
+            },
+            {
+                "advisory_id": "A2", "ecosystem": "heron",
+                "package": "libz",
+                "ranges": [{"introduced": "1.0.dev0",
+                            "fixed": "1.0a0"}],
+                "severity": 10, "likelihood": 10, "day": 0,
+            },
+            {
+                "advisory_id": "A3", "ecosystem": "crane",
+                "package": "libz",
+                "ranges": [{"introduced": "1.0~rc1-1",
+                            "fixed": "1.0-0"}],
+                "severity": 10, "likelihood": 10, "day": 0,
+            },
+        )
+        for body in valid_advisories:
+            self.assertIsNone(validate("advisories", body))
+        for ecosystem, start, end in (
+            ("plain", "1.0.0-rc.1", "1.0.0"),
+            ("wren", "2.0", "3.0.0"),
+            ("wren", "1.0.0", "1.0.0+build"),
+            ("heron", "1.2-3", "2.0"),
+            ("heron", "2.0", "2.0.0"),
+            ("crane", "a1.2", "2.0"),
+            ("crane", "1.2", "1.2-0"),
+        ):
+            self.assertValidationError("advisories", {
+                "advisory_id": "A1", "ecosystem": ecosystem,
+                "package": "libz",
+                "ranges": [{"introduced": start, "fixed": end}],
+                "severity": 10, "likelihood": 10, "day": 0,
+            })
+        self.assertValidationError("advisories", {
+            "advisory_id": "A1", "ecosystem": "rust", "package": "libz",
+            "ranges": [{"introduced": "1.0.0", "fixed": "2.0.0"}],
+            "severity": 10, "likelihood": 10, "day": 0,
+        })
+
+        mixed_scan = {
+            "day": 4,
+            "packages": [
+                {"ecosystem": "wren", "package": "libz",
+                 "version": "1.4.0-rc.2+exp.7"},
+                {"ecosystem": "heron", "package": "libz",
+                 "version": "1!0.3rc1"},
+                {"ecosystem": "crane", "package": "libz",
+                 "version": "2:0.9~rc1-1"},
+                {"package": "libz", "version": "1.2.3"},
+            ],
+        }
+        self.assertIsNone(validate("scans", mixed_scan))
+        self.assertValidationError("scans", {
+            "day": 4,
+            "packages": [
+                {"package": "libz", "version": "1.0.0"},
+                {"ecosystem": "plain", "package": "libz",
+                 "version": "1.0.0"},
+            ],
+        })
+        self.assertValidationError("scans", {
+            "day": 4,
+            "packages": [
+                {"ecosystem": "wren", "package": "libz",
+                 "version": "1.0.0"},
+                {"ecosystem": "wren", "package": "libz",
+                 "version": "1.0.1"},
+            ],
+        })
+        self.assertValidationError("scans", {
+            "day": 4,
+            "packages": [
+                {"ecosystem": "rust", "package": "libz",
+                 "version": "1.0.0"},
+            ],
+        })
+        for ecosystem, text in (
+            ("plain", "2.0"), ("wren", "1.4"), ("heron", "1.2-3"),
+            ("crane", "a1.2"),
+        ):
+            self.assertValidationError("scans", {
+                "day": 4,
+                "packages": [{"ecosystem": ecosystem, "package": "libz",
+                              "version": text}],
+            })
+
+    def test_yank_and_freeze_validation(self):
+        valid_yanks = (
+            {"package": "libz", "version": "1.2.3", "day": 0},
+            {"ecosystem": "heron", "package": "libz",
+             "version": "2.0.0", "day": 9},
+            {"ecosystem": "wren", "package": "libz",
+             "version": "1.0.0-rc.1+build", "day": 1},
+            {"ecosystem": "crane", "package": "libz",
+             "version": "2:0.9~rc1-1", "day": 1},
+        )
+        for body in valid_yanks:
+            self.assertIsNone(validate("yanks", body))
+        for body in (
+            {}, {"package": "libz", "version": "1.0.0"},
+            {"package": "libz", "day": 0},
+            {"version": "1.0.0", "day": 0},
+            {"package": "libz", "version": "1.0.0", "day": -1},
+            {"package": "libz", "version": "1.0.0", "day": True},
+            {"package": "Libz", "version": "1.0.0", "day": 0},
+            {"package": "libz", "version": "1.0", "day": 0},
+            {"ecosystem": "rust", "package": "libz",
+             "version": "1.0.0", "day": 0},
+            {"ecosystem": "heron", "package": "libz",
+             "version": "1.2-3", "day": 0},
+            {"ecosystem": None, "package": "libz",
+             "version": "1.0.0", "day": 0},
+            {"package": "libz", "version": "1.0.0", "day": 0,
+             "extra": 1},
+        ):
+            self.assertValidationError("yanks", body)
+
+        valid_freezes = (
+            {"deployment_id": "d1", "from": 12, "until": 15, "day": 10},
+            {"deployment_id": "d1", "from": 10, "until": 10, "day": 10},
+            {"deployment_id": "d1", "from": 0, "until": 999, "day": 0},
+        )
+        for body in valid_freezes:
+            self.assertIsNone(validate("freezes", body))
+        for body in (
+            {"deployment_id": "d1", "from": 12, "until": 15},
+            {"deployment_id": "d1", "from": 12, "day": 10},
+            {"deployment_id": "d1", "until": 15, "day": 10},
+            {"from": 12, "until": 15, "day": 10},
+            {"deployment_id": "bad id", "from": 12, "until": 15,
+             "day": 10},
+            {"deployment_id": "", "from": 12, "until": 15, "day": 10},
+            {"deployment_id": "d1", "from": 9, "until": 15, "day": 10},
+            {"deployment_id": "d1", "from": 16, "until": 15, "day": 10},
+            {"deployment_id": "d1", "from": -1, "until": 15, "day": 0},
+            {"deployment_id": "d1", "from": 12, "until": -1, "day": 0},
+            {"deployment_id": "d1", "from": True, "until": 15, "day": 10},
+            {"deployment_id": "d1", "from": 12, "until": 15, "day": True},
+            {"deployment_id": "d1", "from": 12.0, "until": 15, "day": 10},
+            {"deployment_id": "d1", "from": 12, "until": 15,
+             "day": 10, "extra": 1},
+        ):
+            self.assertValidationError("freezes", body)
+
 class DomainTests(unittest.TestCase):
     def setUp(self):
         self.s = empty_state()
         add_deployment(self.s, "d1", team_id="t1", criticality=3)
         add_deployment(self.s, "d2", team_id="t2", criticality=2)
 
-    def release(self, package, text, day=0):
-        return domain.apply(self.s, "releases", None, {
-            "package": package, "version": text, "day": day,
-        })
+    def release(self, package, text, day=0, ecosystem=None):
+        body = {"package": package, "version": text, "day": day}
+        if ecosystem is not None:
+            body["ecosystem"] = ecosystem
+        return domain.apply(self.s, "releases", None, body)
 
     def advisory(self, advisory_id, package="libz", ranges=None,
-                 severity=75, likelihood=120, day=0):
+                 severity=75, likelihood=120, day=0, ecosystem=None):
         if ranges is None:
             ranges = [{"introduced": "1.0.0", "fixed": "1.2.0"}]
-        return domain.apply(self.s, "advisories", None, {
+        body = {
             "advisory_id": advisory_id,
             "package": package,
             "ranges": ranges,
             "severity": severity,
             "likelihood": likelihood,
             "day": day,
-        })
+        }
+        if ecosystem is not None:
+            body["ecosystem"] = ecosystem
+        return domain.apply(self.s, "advisories", None, body)
 
     def scan(self, deployment_id, packages, day):
+        items = []
+        for entry in packages:
+            if len(entry) == 2:
+                package, version_text = entry
+                items.append({"package": package, "version": version_text})
+            else:
+                ecosystem, package, version_text = entry
+                items.append({
+                    "ecosystem": ecosystem,
+                    "package": package,
+                    "version": version_text,
+                })
         return domain.apply(self.s, "scans", deployment_id, {
             "day": day,
-            "packages": [
-                {"package": package, "version": version_text}
-                for package, version_text in packages
-            ],
+            "packages": items,
         })
 
     def test_contains(self):
@@ -476,13 +837,17 @@ class DomainTests(unittest.TestCase):
     def test_release_and_duplicates(self):
         result = self.release("libz", "1.0.0", day=2)
         self.assertEqual(result, {
-            "release": {"package": "libz", "version": "1.0.0", "day": 2},
+            "release": {
+                "ecosystem": "plain", "package": "libz",
+                "version": "1.0.0", "day": 2,
+            },
         })
         self.release("libz", "1.2.0", day=3)
-        self.assertEqual(self.s["releases"]["libz"],
+        self.assertEqual(self.s["releases"][("plain", "libz")],
                          {"1.0.0": 2, "1.2.0": 3})
         result["release"]["day"] = 99
-        self.assertEqual(self.s["releases"]["libz"]["1.0.0"], 2)
+        self.assertEqual(
+            self.s["releases"][("plain", "libz")]["1.0.0"], 2)
         before = copy.deepcopy(self.s)
         with self.assertRaises(Error) as caught:
             self.release("libz", "1.0.0", day=4)
@@ -506,6 +871,7 @@ class DomainTests(unittest.TestCase):
         self.assertEqual(result, {
             "advisory": {
                 "advisory_id": "A1",
+                "ecosystem": "plain",
                 "package": "libz",
                 "ranges": [{"introduced": "1.0.0", "fixed": "1.2.0"}],
                 "severity": 75,
@@ -589,9 +955,9 @@ class DomainTests(unittest.TestCase):
             ("zeta", "1.0.0"), ("alpha", "2.0.0"), ("mid", "3.0.0"),
         ], 4)
         self.assertEqual(result["deployment"]["packages"], [
-            {"package": "alpha", "version": "2.0.0"},
-            {"package": "mid", "version": "3.0.0"},
-            {"package": "zeta", "version": "1.0.0"},
+            {"ecosystem": "plain", "package": "alpha", "version": "2.0.0"},
+            {"ecosystem": "plain", "package": "mid", "version": "3.0.0"},
+            {"ecosystem": "plain", "package": "zeta", "version": "1.0.0"},
         ])
         self.assertEqual(result["deployment"]["last_scan_day"], 4)
         self.assertEqual(result["deployment"]["deployment_id"], "d1")
@@ -716,6 +1082,7 @@ class DomainTests(unittest.TestCase):
         self.assertEqual(first, {
             "deployment_id": "d1",
             "advisory_id": "A1",
+            "ecosystem": "plain",
             "package": "libz",
             "version": "1.0.0",
             "opened_day": 2,
@@ -791,6 +1158,8 @@ class DomainTests(unittest.TestCase):
             {"after": ["d1/A1", "d1/A2"]},
             {"deployment_id": [""]}, {"deployment_id": ["bad id"]},
             {"deployment_id": ["d1", "d2"]},
+            {"ecosystem": ["rust"]}, {"ecosystem": [""]},
+            {"ecosystem": ["PLAIN"]}, {"ecosystem": ["plain", "wren"]},
             {"limit": ["9" * 5000]}, {"limit": ["1" + "0" * 5000]},
             {"unknown": ["1"]}, {"": ["1"]},
         ):
@@ -800,6 +1169,7 @@ class DomainTests(unittest.TestCase):
                              (422, "validation_failed"), repr(query))
         for query in ({}, {"limit": ["1"]}, {"limit": ["500"]},
                       {"after": ["missing/A1"]},
+                      {"ecosystem": ["plain"]}, {"ecosystem": ["wren"]},
                       {"deployment_id": ["d1"], "limit": ["4"]}):
             domain.exposures(self.s, None, query)
 
@@ -809,9 +1179,10 @@ class DomainTests(unittest.TestCase):
             dep_id = "d%03d" % i
             add_deployment(self.s, dep_id, team_id="t1")
             self.s["deployments"][dep_id]["packages"] = [
-                {"package": "libz", "version": "1.0.0"}]
+                {"ecosystem": "plain", "package": "libz",
+                 "version": "1.0.0"}]
         self.s["advisories"]["A1"] = {
-            "advisory_id": "A1", "package": "libz",
+            "advisory_id": "A1", "ecosystem": "plain", "package": "libz",
             "ranges": [{"introduced": "1.0.0", "fixed": "1.2.0"}],
             "severity": 75, "likelihood": 10,
             "published_day": 0, "exploited_day": None,
@@ -950,12 +1321,15 @@ class DomainTests(unittest.TestCase):
         self.assertEqual(result["day"], 2)
         self.assertEqual(result["slots"], 5)
         self.assertEqual(result["upgrades"], [{
-            "deployment_id": "d1", "package": "libz", "version": "1.2.0",
+            "deployment_id": "d1", "ecosystem": "plain",
+            "package": "libz", "version": "1.2.0",
         }])
         self.assertEqual(self.s, before)
         record = domain.deployment(self.s, "d1")
-        self.assertEqual(record["packages"],
-                         [{"package": "libz", "version": "1.0.0"}])
+        self.assertEqual(record["packages"], [{
+            "ecosystem": "plain", "package": "libz",
+            "version": "1.0.0",
+        }])
         self.assertEqual(record["last_scan_day"], 1)
         rows = domain.exposures(self.s, "t1", {})["exposures"]
         self.assertEqual(len(rows), 1)
@@ -977,6 +1351,234 @@ class DomainTests(unittest.TestCase):
         result = domain.summary(self.s)
         self.assertEqual(result["exploited_open"], 1)
         self.assertEqual(result["risk"], 3 * 50)
+
+    def test_ecosystems_separate_packages_and_advice(self):
+        self.release("libz", "1.0.0", 0, ecosystem="plain")
+        self.release("libz", "1.0.0+build", 0, ecosystem="wren")
+        self.release("libz", "2.0", 0, ecosystem="heron")
+        self.release("libz", "1.2", 0, ecosystem="crane")
+        before = copy.deepcopy(self.s)
+        with self.assertRaises(Error) as caught:
+            self.release("libz", "1.0.0", 1, ecosystem="wren")
+        self.assertEqual((caught.exception.status, caught.exception.code),
+                         (409, "already_released"))
+        self.assertEqual(self.s, before)
+        result = self.scan("d1", [
+            ("wren", "libz", "1.0.0"),
+            ("plain", "libz", "1.0.0"),
+            ("heron", "libz", "2.0.0"),
+            ("crane", "libz", "1.2-0"),
+        ], 1)
+        self.assertEqual(result["deployment"]["packages"], [
+            {"ecosystem": "crane", "package": "libz", "version": "1.2-0"},
+            {"ecosystem": "heron", "package": "libz", "version": "2.0.0"},
+            {"ecosystem": "plain", "package": "libz", "version": "1.0.0"},
+            {"ecosystem": "wren", "package": "libz", "version": "1.0.0"},
+        ])
+        self.advisory(
+            "Aw", ecosystem="wren", ranges=[
+                {"introduced": "1.0.0-rc.1", "fixed": None}], day=1)
+        self.advisory(
+            "Ap", ecosystem="plain", ranges=[
+                {"introduced": "0.9.0", "fixed": "1.1.0"}], day=1)
+        self.advisory(
+            "Ah", ecosystem="heron", ranges=[
+                {"introduced": "0.0", "fixed": "9.0"}], day=1)
+        self.assertEqual(set(self.s["open"]), {
+            ("d1", "Aw"), ("d1", "Ap"), ("d1", "Ah")})
+        result = domain.exposures(self.s, "t1", {})
+        by_adv = {row["advisory_id"]: row for row in result["exposures"]}
+        self.assertEqual(by_adv["Aw"]["ecosystem"], "wren")
+        self.assertEqual(by_adv["Aw"]["version"], "1.0.0")
+        self.assertEqual(by_adv["Ap"]["version"], "1.0.0")
+        self.assertEqual(by_adv["Ah"]["ecosystem"], "heron")
+        self.assertEqual(by_adv["Ah"]["version"], "2.0.0")
+
+    def test_versions_written_alias_and_exposure_update(self):
+        self.release("libz", "1.0.0+build", 0, ecosystem="wren")
+        self.release("libz", "1.1.0", 0, ecosystem="wren")
+        self.scan("d1", [("wren", "libz", "1.0.0")], 1)
+        result = self.advisory(
+            "Aw", ecosystem="wren", day=1,
+            ranges=[{"introduced": "0.9.0", "fixed": "1.1.0+build"}])
+        self.assertEqual(result["advisory"]["ranges"][0]["fixed"],
+                         "1.1.0+build")
+        self.assertEqual(self.s["releases"][("wren", "libz")],
+                         {"1.0.0+build": 0, "1.1.0": 0})
+        row = domain.exposures(self.s, "t1", {})["exposures"][0]
+        self.assertEqual((row["version"], row["opened_day"], row["fix_by"]),
+                         ("1.0.0", 1, 31))
+        self.scan("d1", [("wren", "libz", "1.0.0+other")], 2)
+        row = domain.exposures(self.s, "t1", {})["exposures"][0]
+        self.assertEqual((row["version"], row["opened_day"], row["fix_by"]),
+                         ("1.0.0+other", 1, 31))
+        self.assertEqual(
+            domain.deployment(self.s, "d1")["packages"][0]["version"],
+            "1.0.0+other")
+        self.scan("d1", [("wren", "libz", "1.1.0")], 3)
+        self.assertNotIn(("d1", "Aw"), self.s["open"])
+        self.scan("d1", [("wren", "libz", "1.0.0+x")], 4)
+        row = domain.exposures(self.s, "t1", {})["exposures"][0]
+        self.assertEqual((row["version"], row["opened_day"], row["fix_by"]),
+                         ("1.0.0+x", 4, 34))
+
+    def test_yanks(self):
+        self.release("libz", "2.0", 0, ecosystem="heron")
+        self.release("libz", "2.0.0", 0, ecosystem="wren")
+        result = domain.apply(self.s, "yanks", "", {
+            "ecosystem": "heron", "package": "libz",
+            "version": "2.0.0", "day": 5,
+        })
+        self.assertEqual(result, {
+            "yank": {
+                "ecosystem": "heron", "package": "libz",
+                "version": "2.0", "day": 5,
+            },
+        })
+        self.assertIn(("heron", "libz", "2.0"), self.s["yanked"])
+        self.assertNotIn(("wren", "libz", "2.0.0"), self.s["yanked"])
+        before = copy.deepcopy(self.s)
+        with self.assertRaises(Error) as caught:
+            domain.apply(self.s, "yanks", "", {
+                "ecosystem": "heron", "package": "libz",
+                "version": "2.0", "day": 6,
+            })
+        self.assertEqual((caught.exception.status, caught.exception.code),
+                         (409, "already_yanked"))
+        self.assertEqual(self.s, before)
+        for eco, pkg, text in (
+            ("heron", "libz", "2.1"), ("plain", "libz", "2.0.0"),
+            ("heron", "other", "2.0"),
+        ):
+            before = copy.deepcopy(self.s)
+            with self.assertRaises(Error) as caught:
+                domain.apply(self.s, "yanks", "", {
+                    "ecosystem": eco, "package": pkg,
+                    "version": text, "day": 6,
+                })
+            self.assertEqual(
+                (caught.exception.status, caught.exception.code),
+                (409, "unknown_release"), (eco, pkg, text))
+            self.assertEqual(self.s, before)
+        self.scan("d1", [("heron", "libz", "2.0.0")], 7)
+        self.advisory(
+            "Ah", ecosystem="heron", ranges=[
+                {"introduced": "0.0", "fixed": "3.0"}], day=7)
+        row = domain.exposures(self.s, "t1", {})["exposures"][0]
+        self.assertEqual((row["ecosystem"], row["version"]), ("heron", "2.0.0"))
+        summary_before = domain.summary(self.s)
+        result = domain.apply(self.s, "yanks", "", {
+            "ecosystem": "wren", "package": "libz",
+            "version": "2.0.0", "day": 8,
+        })
+        self.assertEqual(result["yank"]["version"], "2.0.0")
+        self.assertIn(("wren", "libz", "2.0.0"), self.s["yanked"])
+        self.s["day"] = 8
+        self.assertEqual(domain.summary(self.s)["open_exposures"],
+                         summary_before["open_exposures"])
+
+    def test_freezes(self):
+        self.release("libz", "1.0.0", 0)
+        self.scan("d1", [("libz", "1.0.0")], 1)
+        self.advisory("A1", day=1)
+        result = domain.apply(self.s, "freezes", "", {
+            "deployment_id": "d1", "from": 12, "until": 15, "day": 10,
+        })
+        self.assertEqual(result, {
+            "freeze": {
+                "deployment_id": "d1", "from": 12,
+                "until": 15, "day": 10,
+            },
+        })
+        self.assertEqual(self.s["freezes"]["d1"], [(12, 15)])
+        domain.apply(self.s, "freezes", "", {
+            "deployment_id": "d1", "from": 14, "until": 20, "day": 10,
+        })
+        self.assertEqual(self.s["freezes"]["d1"], [(12, 15), (14, 20)])
+        self.assertEqual(self.s["freezes"]["d2"], [])
+        before = copy.deepcopy(self.s)
+        with self.assertRaises(Error) as caught:
+            domain.apply(self.s, "freezes", "", {
+                "deployment_id": "missing", "from": 12,
+                "until": 15, "day": 10,
+            })
+        self.assertEqual((caught.exception.status, caught.exception.code),
+                         (404, "not_found"))
+        self.assertEqual(self.s, before)
+        self.assertEqual(len(domain.exposures(self.s, "t1", {})["exposures"]),
+                         1)
+        self.assertEqual(domain.summary(self.s)["open_exposures"], 1)
+
+    def test_exposures_ecosystem_filter(self):
+        add_deployment(self.s, "d3", team_id="t1")
+        self.release("libz", "1.0.0", 0, ecosystem="plain")
+        self.release("libz", "1.0.0", 0, ecosystem="wren")
+        self.release("libz", "1.0.0", 0, ecosystem="heron")
+        self.release("libz", "1.2", 0, ecosystem="crane")
+        self.scan("d1", [
+            ("plain", "libz", "1.0.0"),
+            ("wren", "libz", "1.0.0"),
+            ("heron", "libz", "1.0.0"),
+        ], 1)
+        self.scan("d2", [
+            ("wren", "libz", "1.0.0"),
+            ("crane", "libz", "1.2"),
+        ], 1)
+        self.scan("d3", [("plain", "libz", "1.0.0")], 1)
+        for eco, aid in (("plain", "A1"), ("wren", "A2"),
+                         ("heron", "A3"), ("crane", "A4")):
+            self.advisory(
+                aid, ecosystem=eco, day=1,
+                ranges=[{"introduced": None, "fixed": None}])
+        self.s["day"] = 1
+        all_rows = domain.exposures(self.s, None, {})["exposures"]
+        self.assertEqual(len(all_rows), 6)
+        wren = domain.exposures(self.s, None, {"ecosystem": ["wren"]})
+        self.assertEqual(
+            [(r["deployment_id"], r["advisory_id"], r["ecosystem"])
+             for r in wren["exposures"]],
+            [("d1", "A2", "wren"), ("d2", "A2", "wren")])
+        self.assertFalse(wren["has_more"])
+        page = domain.exposures(
+            self.s, None, {"ecosystem": ["wren"], "limit": ["1"]})
+        self.assertEqual([r["deployment_id"] for r in page["exposures"]],
+                         ["d1"])
+        self.assertTrue(page["has_more"])
+        next_page = domain.exposures(
+            self.s, None, {"ecosystem": ["wren"], "limit": ["1"],
+                           "after": ["d1/A2"]})
+        self.assertEqual([r["deployment_id"] for r in next_page["exposures"]],
+                         ["d2"])
+        self.assertFalse(next_page["has_more"])
+        after_nonmatch = domain.exposures(
+            self.s, None, {"ecosystem": ["wren"], "after": ["d1/A1"]})
+        self.assertEqual(
+            [r["deployment_id"] for r in after_nonmatch["exposures"]],
+            ["d1", "d2"])
+        self.assertEqual(
+            domain.exposures(self.s, "t1", {"ecosystem": ["plain"]}),
+            {"exposures": [
+                next(r for r in all_rows
+                     if r["deployment_id"] == "d1"
+                     and r["advisory_id"] == "A1"),
+                next(r for r in all_rows
+                     if r["deployment_id"] == "d3"
+                     and r["advisory_id"] == "A1"),
+            ], "has_more": False})
+        self.assertEqual(
+            domain.exposures(self.s, "t2", {
+                "ecosystem": ["plain"], "limit": ["1"]}),
+            {"exposures": [], "has_more": False})
+        crane = domain.exposures(
+            self.s, "t2", {"ecosystem": ["crane"]})["exposures"]
+        self.assertEqual(len(crane), 1)
+        self.assertEqual(crane[0]["version"], "1.2")
+        with self.assertRaises(Error) as caught:
+            domain.exposures(self.s, None, {
+                "deployment_id": ["missing"], "ecosystem": ["rust"]})
+        self.assertEqual((caught.exception.status, caught.exception.code),
+                         (422, "validation_failed"))
+
 
 
 if __name__ == "__main__":
