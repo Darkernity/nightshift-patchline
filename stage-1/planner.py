@@ -9,10 +9,10 @@ number = lru_cache(maxsize=8192)(version)
 
 
 def targets(releases, advisories):
-    """Keep only the newest version for each distinct exposure set.
+    """Walk newest first, recording only entries to and exits from ranges.
 
-    The set can only change at a range boundary. Sweeping those boundaries
-    avoids a deployments x releases x advisories search on every plan.
+    Reference counts collapse overlapping ranges of one advisory. Every
+    version between two changes has the same effect, so keep the newest.
     """
     versions = sorted(releases, key=number)
     keys = list(map(number, versions))
@@ -23,20 +23,45 @@ def targets(releases, advisories):
             lo = bisect_left(keys, number(start)) if start else 0
             hi = bisect_left(keys, number(end)) if end else len(keys)
             if lo < hi:
-                changes[lo].append((name, 1))
-                changes[hi].append((name, -1))
+                changes[hi - 1].append((name, 1))
+                if lo:
+                    changes[lo - 1].append((name, -1))
     active = defaultdict(int)
-    choices = {}
-    last = 0
-    for pos in sorted(set(changes) | {len(keys)}):
-        if pos > last:
-            choices[frozenset(active)] = versions[pos - 1]
+    choices = []
+    for pos in sorted(set(changes) | {len(keys) - 1}, reverse=True):
+        deltas = []
         for name, delta in changes[pos]:
             active[name] += delta
             if not active[name]:
                 del active[name]
-        last = pos
-    return sorted(((number(v), v, risks) for risks, v in choices.items()), reverse=True)
+                deltas.append((name, -1))
+            elif active[name] == 1 and delta > 0:
+                deltas.append((name, 1))
+        choices.append((keys[pos], versions[pos], deltas))
+        if not active:
+            break
+    return choices
+
+
+def choose(base, choices, current, weights):
+    # Start as though all open exposures close, then adjust that total
+    # once per range boundary instead of rescoring each advisory at each release.
+    best = None
+    gained, closed, added = sum(weights.values()), len(weights), 0
+    for key, text, deltas in choices:
+        if key <= current:
+            break
+        for aid, direction in deltas:
+            if aid in weights:
+                gained -= direction * weights[aid]
+                closed -= direction
+            else:
+                added += direction * base[aid]
+        if closed:
+            score = (gained - added, gained, closed, key, text)
+            if best is None or score > best:
+                best = score
+    return best
 
 
 def cost(advisory, day, deadline=None):
@@ -75,20 +100,7 @@ def plan(state, body):
             options[package] = (base, targets(state["releases"][package], advisories))
         base, choices = options[package]
         current = runs[did][package]
-        best = None
-        for key, text, affected in choices:
-            if key <= current:
-                break
-            closed = weights.keys() - affected
-            if not closed:
-                continue
-            gained = sum(weights[k] for k in closed)
-            added = sum(base[k] for k in affected - weights.keys())
-            score = (gained - added, gained, len(closed), key, text)
-            if best is None or score > best:
-                best = score
-            if not affected:
-                break
+        best = choose(base, choices, current, weights)
         if best:
             dep = state["deployments"][did]
             gap = min((w - day - 1) % 7 + 1 for w in dep["windows"])
