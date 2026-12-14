@@ -97,13 +97,11 @@ def _summary_changed(s):
 def _record_open(s, deployment_id, advisory_id, day):
     advisory = s["advisories"][advisory_id]
     key = (deployment_id, advisory_id)
-    before = s["open"].get(key)
     record = {
         "opened_day": day,
         "fix_by": _fix_by(advisory["severity"], day),
     }
     s["open"][key] = record
-    history.record_exposure(s, day, key, before, record)
     cache = s.get("_open_by_dep")
     if cache is not None:
         ids = cache.setdefault(deployment_id, [])
@@ -115,10 +113,8 @@ def _record_open(s, deployment_id, advisory_id, day):
 
 def _record_close(s, deployment_id, advisory_id, day):
     key = (deployment_id, advisory_id)
-    before = s["open"].get(key)
     if key in s["open"]:
         del s["open"][key]
-    history.record_exposure(s, day, key, before, None)
     cache = s.get("_open_by_dep")
     if cache is not None:
         ids = cache.get(deployment_id)
@@ -207,7 +203,10 @@ def _apply_advisories(s, ident, body):
         "likelihood": body["likelihood"],
         "published_day": day,
         "exploited_day": None,
+        "amended_day": None,
+        "withdrawn_day": None,
     }
+    history.ensure(s)
     s["advisories"][advisory_id] = record
     package_index = s.get("_adv_by_pkg")
     if package_index is not None:
@@ -216,6 +215,7 @@ def _apply_advisories(s, ident, body):
         ran = _dep_packages(s, deployment_id).get((ecosystem, package))
         if ran is not None and contains(record, ran):
             _record_open(s, deployment_id, advisory_id, day)
+    history.record(s, "advisories", ident, body)
     return {"advisory": _copy(record)}
 
 
@@ -223,11 +223,87 @@ def _apply_exploited(s, ident, body):
     advisory = s["advisories"].get(ident)
     if advisory is None:
         raise Error(404, "not_found", "advisory not found")
+    if advisory.get("withdrawn_day") is not None:
+        raise Error(409, "withdrawn", "advisory was withdrawn")
     if advisory["exploited_day"] is not None:
         raise Error(409, "already_exploited", "advisory already exploited")
-    advisory["exploited_day"] = body["day"]
+    since = body.get("since")
+    if since is not None and since < advisory["published_day"]:
+        raise Error(409, "before_publication",
+                    "exploitation cannot predate publication")
+    history.ensure(s)
+    advisory["exploited_day"] = body["day"] if since is None else since
     _summary_changed(s)
+    history.record(s, "exploited", ident, body)
     return {"advisory": _copy(advisory)}
+
+
+def _apply_amendments(s, ident, body):
+    advisory = s["advisories"].get(ident)
+    if advisory is None:
+        raise Error(404, "not_found", "advisory not found")
+    if advisory.get("withdrawn_day") is not None:
+        raise Error(409, "withdrawn", "advisory was withdrawn")
+    day = body["day"]
+    history.ensure(s)
+    if "ranges" in body:
+        advisory["ranges"] = [
+            {"introduced": item["introduced"], "fixed": item["fixed"]}
+            for item in body["ranges"]
+        ]
+    if "severity" in body:
+        advisory["severity"] = body["severity"]
+    advisory["amended_day"] = day
+    _refresh_advisory_live(s, ident, day)
+    _summary_changed(s)
+    history.record(s, "amendments", ident, body)
+    return {"advisory": _copy(advisory)}
+
+
+def _apply_withdrawal(s, ident, body):
+    advisory = s["advisories"].get(ident)
+    if advisory is None:
+        raise Error(404, "not_found", "advisory not found")
+    if advisory.get("withdrawn_day") is not None:
+        raise Error(409, "withdrawn", "advisory was withdrawn")
+    day = body["day"]
+    history.ensure(s)
+    advisory["withdrawn_day"] = day
+    for deployment_id, advisory_id in list(s["open"]):
+        if advisory_id == ident:
+            _record_close(s, deployment_id, advisory_id, day)
+    _summary_changed(s)
+    history.record(s, "withdrawal", ident, body)
+    return {"advisory": _copy(advisory)}
+
+
+def _apply_acceptances(s, ident, body):
+    deployment_id = body["deployment_id"]
+    advisory_id = body["advisory_id"]
+    day = body["day"]
+    until = body["until"]
+    if deployment_id not in s["deployments"]:
+        raise Error(404, "not_found", "deployment not found")
+    if (deployment_id, advisory_id) not in s["open"]:
+        raise Error(409, "not_exposed",
+                    "deployment has no open exposure to advisory")
+    history.ensure(s)
+    acceptances = s.get("acceptances")
+    if acceptances is None:
+        acceptances = {}
+        s["acceptances"] = acceptances
+    acceptances.setdefault(
+        (deployment_id, advisory_id), []).append((day, until))
+    _summary_changed(s)
+    history.record(s, "acceptances", ident, body)
+    return {
+        "acceptance": {
+            "deployment_id": deployment_id,
+            "advisory_id": advisory_id,
+            "from": day,
+            "until": until,
+        }
+    }
 
 
 def _apply_scans(s, ident, body):
@@ -281,7 +357,6 @@ def _apply_scans(s, ident, body):
         )
     ]
     deployment["last_scan_day"] = day
-    history.record_deployment(s, day, ident, deployment)
     if s.get("_dep_pkg") is not None:
         s["_dep_pkg"][ident] = new_versions
 
@@ -301,7 +376,11 @@ def _apply_scans(s, ident, body):
                     _record_open(s, ident, advisory_id, day)
                 elif not holds and key in s["open"]:
                     _record_close(s, ident, advisory_id, day)
-    return {"deployment": _copy(deployment)}
+    history.record(s, "scans", ident, body)
+    s.pop("_open_by_dep", None)
+    s.pop("_dep_pkg", None)
+    s.pop("_summary_cache", None)
+    return {"deployment": _copy(s["deployments"][ident])}
 
 
 def _apply_changes(s, ident, body):
@@ -314,8 +393,8 @@ def _apply_changes(s, ident, body):
         deployment["criticality"] = body["criticality"]
     if "windows" in body:
         deployment["windows"] = list(body["windows"])
-    history.record_deployment(s, day, ident, deployment)
     _summary_changed(s)
+    history.record(s, "changes", ident, body)
     return {"deployment": _copy(deployment)}
 
 
@@ -381,6 +460,12 @@ def apply(s, action, ident, body):
         return _apply_advisories(s, ident, body)
     if action == "exploited":
         return _apply_exploited(s, ident, body)
+    if action == "amendments":
+        return _apply_amendments(s, ident, body)
+    if action == "withdrawal":
+        return _apply_withdrawal(s, ident, body)
+    if action == "acceptances":
+        return _apply_acceptances(s, ident, body)
     if action == "scans":
         return _apply_scans(s, ident, body)
     if action == "changes":
@@ -392,8 +477,40 @@ def apply(s, action, ident, body):
     raise ValueError("unknown action: %r" % (action,))
 
 
-def at(s, day):
-    return history.at(s, day)
+def at(s, day, known=None):
+    return history.at(s, day, known)
+
+
+def accepted_until(s, deployment_id, advisory_id, day):
+    acceptances = s.get("acceptances") or {}
+    best = None
+    for start, until in acceptances.get((deployment_id, advisory_id), ()):
+        if start <= day <= until and (best is None or until > best):
+            best = until
+    return best
+
+
+def _refresh_advisory_live(s, advisory_id, day):
+    advisory = s["advisories"][advisory_id]
+    ecosystem = advisory.get("ecosystem", "plain")
+    package_key = (ecosystem, advisory["package"])
+    withdrawn = advisory.get("withdrawn_day") is not None
+    for deployment_id in s["deployments"]:
+        version_text = _dep_packages(s, deployment_id).get(package_key)
+        holds = (
+            not withdrawn
+            and version_text is not None
+            and contains(advisory, version_text)
+        )
+        key = (deployment_id, advisory_id)
+        if holds:
+            if key in s["open"]:
+                s["open"][key]["fix_by"] = _fix_by(
+                    advisory["severity"], s["open"][key]["opened_day"])
+            else:
+                _record_open(s, deployment_id, advisory_id, day)
+        elif key in s["open"]:
+            _record_close(s, deployment_id, advisory_id, day)
 
 
 def deployment(s, ident):
@@ -518,7 +635,9 @@ def exposures(s, team, query):
                 has_more = True
                 break
             exposure = s["open"][(deployment_id, advisory_id)]
-            fix_by = exposure["fix_by"]
+            fix_by = _fix_by(advisory["severity"], exposure["opened_day"])
+            accepted = accepted_until(
+                s, deployment_id, advisory_id, day)
             exploited_day = advisory["exploited_day"]
             exploited = (
                 exploited_day is not None
@@ -533,7 +652,8 @@ def exposures(s, team, query):
                 "opened_day": exposure["opened_day"],
                 "fix_by": fix_by,
                 "exploited": exploited,
-                "overdue": day > fix_by,
+                "overdue": (accepted is None) and day > fix_by,
+                "accepted_until": accepted,
                 "via": list(origins.get(package_key, ())),
             })
         if has_more:
@@ -559,8 +679,10 @@ def summary(s):
         if record is None or advisory is None:
             continue
         open_exposures += 1
-        fix_by = exposure["fix_by"]
-        is_overdue = day > fix_by
+        fix_by = _fix_by(advisory["severity"], exposure["opened_day"])
+        accepted = accepted_until(
+            s, deployment_id, advisory_id, day)
+        is_overdue = accepted is None and day > fix_by
         exploited_day = advisory["exploited_day"]
         exploited = (
             exploited_day is not None
@@ -570,6 +692,8 @@ def summary(s):
             overdue += 1
         if exploited:
             exploited_open += 1
+        if accepted is not None:
+            continue
         weight = record["criticality"] * advisory["severity"]
         if exploited and exploited_day <= day:
             weight *= 10

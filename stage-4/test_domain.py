@@ -36,6 +36,7 @@ def empty_state():
         "yanked": set(),
         "freezes": {},
         "requirements": {},
+        "acceptances": {},
     }
 
 
@@ -868,6 +869,105 @@ class ValidationGate(unittest.TestCase):
             "requires": [],
         })
 
+    def test_stage4_request_validation(self):
+        # Amendments: at least one of ranges/severity, bounds in advisory ecosystem.
+        for body, eco in (
+            ({"day": 12, "ranges": [
+                {"introduced": "1.0.0", "fixed": "1.3.0"}],
+              "severity": 85}, "plain"),
+            ({"day": 12, "severity": 0}, "plain"),
+            ({"day": 12, "severity": 100}, "wren"),
+            ({"day": 12, "ranges": [
+                {"introduced": "1.0.0-rc.1", "fixed": "1.0.0"}]},
+             "wren"),
+            ({"day": 12, "ranges": [
+                {"introduced": "1.0.dev0", "fixed": "1.0a0"}]},
+             "heron"),
+            ({"day": 12, "ranges": [
+                {"introduced": "1.0~rc1-1", "fixed": "1.0-0"}]},
+             "crane"),
+        ):
+            self.assertIsNone(validate("amendments", body, eco))
+        for body, eco in (
+            ({"day": 12}, "plain"),
+            ({"day": 12, "likelihood": 5}, "plain"),
+            ({"day": 12, "severity": -1}, "plain"),
+            ({"day": 12, "severity": 101}, "plain"),
+            ({"day": 12, "severity": True}, "plain"),
+            ({"day": 12, "ranges": []}, "plain"),
+            ({"day": 12, "ranges": [
+                {"introduced": "1.0.0", "fixed": "1.0.0"}]}, "plain"),
+            ({"day": 12, "ranges": [
+                {"introduced": "1.0", "fixed": "2.0.0"}]}, "plain"),
+            ({"day": 12, "ranges": [
+                {"introduced": "1.0.0", "fixed": "1.0.0+build"}]}, "wren"),
+            ({"day": 12, "ranges": [
+                {"introduced": "2.0", "fixed": "2.0.0"}]}, "heron"),
+            ({"day": -1, "severity": 50}, "plain"),
+            ({"day": 12, "severity": 50, "extra": 1}, "plain"),
+            ({"day": 12, "ranges": "x"}, "plain"),
+        ):
+            with self.assertRaises(Error) as caught:
+                validate("amendments", body, eco)
+            self.assertEqual((caught.exception.status, caught.exception.code),
+                             (422, "validation_failed"), (body, eco))
+
+        self.assertIsNone(validate("withdrawal", {"day": 0}))
+        self.assertIsNone(validate("withdrawal", {"day": 99}))
+        for body in (
+            {}, {"day": -1}, {"day": True}, {"day": 1.0},
+            {"day": 0, "severity": 10}, {"day": 0, "extra": 1},
+        ):
+            self.assertValidationError("withdrawal", body)
+
+        self.assertIsNone(validate("acceptances", {
+            "deployment_id": "d1", "advisory_id": "A1",
+            "until": 40, "day": 12,
+        }))
+        self.assertIsNone(validate("acceptances", {
+            "deployment_id": "d1", "advisory_id": "A1",
+            "until": 0, "day": 0,
+        }))
+        for body in (
+            {"deployment_id": "d1", "advisory_id": "A1", "day": 12},
+            {"deployment_id": "d1", "advisory_id": "A1", "until": 40},
+            {"advisory_id": "A1", "until": 40, "day": 12},
+            {"deployment_id": "d1", "until": 40, "day": 12},
+            {"deployment_id": "bad id", "advisory_id": "A1",
+             "until": 40, "day": 12},
+            {"deployment_id": "d1", "advisory_id": "", "until": 40,
+             "day": 12},
+            {"deployment_id": "d1", "advisory_id": "A1", "until": 11,
+             "day": 12},
+            {"deployment_id": "d1", "advisory_id": "A1", "until": -1,
+             "day": 0},
+            {"deployment_id": "d1", "advisory_id": "A1", "until": True,
+             "day": 0},
+            {"deployment_id": "d1", "advisory_id": "A1", "until": 40,
+             "day": -1},
+            {"deployment_id": "d1", "advisory_id": "A1", "until": 40,
+             "day": 12, "extra": 1},
+        ):
+            self.assertValidationError("acceptances", body)
+
+        for body in (
+            {"day": 30, "since": 24},
+            {"day": 0, "since": 0},
+            {"day": 30, "since": 30},
+        ):
+            self.assertIsNone(validate("exploited", body))
+        for body in (
+            {"day": 30, "since": -1},
+            {"day": 30, "since": 31},
+            {"day": 30, "since": True},
+            {"day": 30, "since": 24.0},
+            {"day": 30, "since": "24"},
+            {"day": 30, "since": None},
+            {"day": 30, "extra": 1},
+            {"since": 24},
+        ):
+            self.assertValidationError("exploited", body)
+
 class DomainTests(unittest.TestCase):
     def setUp(self):
         self.s = empty_state()
@@ -991,6 +1091,8 @@ class DomainTests(unittest.TestCase):
                 "likelihood": 120,
                 "published_day": 3,
                 "exploited_day": None,
+                "amended_day": None,
+                "withdrawn_day": None,
             },
         })
         self.assertEqual(self.s["open"][("d1", "A1")],
@@ -1202,6 +1304,7 @@ class DomainTests(unittest.TestCase):
             "fix_by": 92,
             "exploited": False,
             "overdue": False,
+            "accepted_until": None,
             "via": ["libz"],
         })
         team_result = domain.exposures(self.s, "t1", {})
@@ -1925,6 +2028,349 @@ class DomainTests(unittest.TestCase):
         rows = domain.exposures(self.s, "t2", {})["exposures"]
         self.assertEqual(len(rows), 1)
         self.assertEqual(rows[0]["via"], [])
+
+
+    def apply_action(self, action, ident, body):
+        result = domain.apply(self.s, action, ident, body)
+        self.s["day"] = max(self.s["day"], body["day"])
+        return result
+
+    def test_amendments_and_withdrawal_live(self):
+        self.release("libz", "1.0.0", 0)
+        self.release("libz", "1.1.0", 0)
+        self.scan("d1", [("libz", "1.0.0")], 1)
+        self.scan("d2", [("libz", "1.1.0")], 1)
+        self.advisory("A1", day=2, severity=75, ranges=[
+            {"introduced": "1.0.0", "fixed": "1.2.0"}])
+        self.s["day"] = 2
+        self.assertEqual(set(self.s["open"]), {("d1", "A1"), ("d2", "A1")})
+        result = self.apply_action("amendments", "A1", {
+            "day": 3, "ranges": [
+                {"introduced": "1.0.0", "fixed": "1.1.0"}],
+        })
+        self.assertEqual(result["advisory"]["amended_day"], 3)
+        self.assertEqual(result["advisory"]["withdrawn_day"], None)
+        self.assertEqual(result["advisory"]["ranges"], [
+            {"introduced": "1.0.0", "fixed": "1.1.0"}])
+        self.assertEqual(result["advisory"]["severity"], 75)
+        self.assertEqual(set(self.s["open"]), {("d1", "A1")})
+        self.assertEqual(self.s["open"][("d1", "A1")],
+                         {"opened_day": 2, "fix_by": 32})
+        result = self.apply_action("amendments", "A1", {"day": 4,
+                                                        "severity": 95})
+        self.assertEqual(result["advisory"]["severity"], 95)
+        self.assertEqual(result["advisory"]["amended_day"], 4)
+        self.assertEqual(self.s["open"][("d1", "A1")],
+                         {"opened_day": 2, "fix_by": 9})
+        self.s["day"] = 4
+        row = domain.exposures(self.s, "t1", {})["exposures"][0]
+        self.assertEqual((row["fix_by"], row["overdue"],
+                          row["accepted_until"]), (9, False, None))
+        self.assertEqual(domain.summary(self.s)["risk"], 3 * 95)
+        self.s["day"] = 10
+        row = domain.exposures(self.s, "t1", {})["exposures"][0]
+        self.assertTrue(row["overdue"])
+        self.assertEqual(domain.summary(self.s)["risk"], 3 * 95 * 5)
+        result = self.apply_action("amendments", "A1", {
+            "day": 11, "ranges": [
+                {"introduced": "2.0.0", "fixed": "3.0.0"}],
+            "severity": 50,
+        })
+        self.assertEqual(set(self.s["open"]), set())
+        self.assertEqual(result["advisory"]["amended_day"], 11)
+        result = self.apply_action("amendments", "A1", {
+            "day": 12, "ranges": [
+                {"introduced": "1.0.0", "fixed": "1.2.0"}],
+        })
+        self.assertEqual(self.s["open"][("d1", "A1")],
+                         {"opened_day": 12, "fix_by": 102})
+        self.assertEqual(result["advisory"]["amended_day"], 12)
+        result = self.apply_action("withdrawal", "A1", {"day": 13})
+        self.assertEqual(result["advisory"]["withdrawn_day"], 13)
+        self.assertEqual(result["advisory"]["amended_day"], 12)
+        self.assertEqual(self.s["open"], {})
+        before = copy.deepcopy(self.s)
+        for action, body in (
+            ("amendments", {"day": 14, "severity": 50}),
+            ("withdrawal", {"day": 14}),
+            ("exploited", {"day": 14}),
+        ):
+            with self.assertRaises(Error) as caught:
+                domain.apply(self.s, action, "A1", body)
+            self.assertEqual(
+                (caught.exception.status, caught.exception.code),
+                (409, "withdrawn"), action)
+            self.assertEqual(self.s, before)
+        for action, body in (
+            ("amendments", {"day": 14, "severity": 50}),
+            ("withdrawal", {"day": 14}),
+        ):
+            with self.assertRaises(Error) as caught:
+                domain.apply(self.s, action, "missing", body)
+            self.assertEqual(
+                (caught.exception.status, caught.exception.code),
+                (404, "not_found"), action)
+
+    def test_exploited_since_live_and_errors(self):
+        self.release("libz", "1.0.0", 0)
+        self.scan("d1", [("libz", "1.0.0")], 1)
+        self.advisory("A1", day=4, severity=90, ranges=[
+            {"introduced": None, "fixed": None}])
+        self.s["day"] = 4
+        before = copy.deepcopy(self.s)
+        with self.assertRaises(Error) as caught:
+            domain.apply(self.s, "exploited", "A1",
+                         {"day": 10, "since": 2})
+        self.assertEqual((caught.exception.status, caught.exception.code),
+                         (409, "before_publication"))
+        self.assertEqual(self.s, before)
+        result = self.apply_action("exploited", "A1",
+                                   {"day": 10, "since": 4})
+        self.assertEqual(result["advisory"]["exploited_day"], 4)
+        self.assertEqual(self.s["advisories"]["A1"]["exploited_day"], 4)
+        self.assertEqual(domain.summary(self.s)["exploited_open"], 1)
+        self.assertEqual(domain.summary(self.s)["risk"], 3 * 90 * 10)
+        row = domain.exposures(self.s, "t1", {})["exposures"][0]
+        self.assertTrue(row["exploited"])
+        before = copy.deepcopy(self.s)
+        with self.assertRaises(Error) as caught:
+            domain.apply(self.s, "exploited", "A1", {"day": 11})
+        self.assertEqual((caught.exception.status, caught.exception.code),
+                         (409, "already_exploited"))
+        self.assertEqual(self.s, before)
+        with self.assertRaises(Error) as caught:
+            domain.apply(self.s, "exploited", "missing", {"day": 11})
+        self.assertEqual((caught.exception.status, caught.exception.code),
+                         (404, "not_found"))
+        self.release("other", "1.0.0", 0)
+        self.scan("d2", [("other", "1.0.0")], 1)
+        self.advisory("A2", package="other", day=11, severity=50, ranges=[
+            {"introduced": None, "fixed": None}])
+        result = self.apply_action("exploited", "A2", {"day": 12})
+        self.assertEqual(result["advisory"]["exploited_day"], 12)
+        self.assertEqual(self.apply_action("withdrawal", "A2",
+                                           {"day": 13})["advisory"]
+                         ["withdrawn_day"], 13)
+        with self.assertRaises(Error) as caught:
+            domain.apply(self.s, "exploited", "A2", {"day": 13})
+        self.assertEqual((caught.exception.status, caught.exception.code),
+                         (409, "withdrawn"))
+
+    def test_acceptances_and_accepted_risk(self):
+        s = {"acceptances": {}}
+        self.assertEqual(domain.accepted_until(s, "d1", "A1", 5), None)
+        s["acceptances"][("d1", "A1")] = [(12, 40), (50, 60), (20, 30)]
+        self.assertEqual(domain.accepted_until(s, "d1", "A1", 11), None)
+        self.assertEqual(domain.accepted_until(s, "d1", "A1", 12), 40)
+        self.assertEqual(domain.accepted_until(s, "d1", "A1", 19), 40)
+        self.assertEqual(domain.accepted_until(s, "d1", "A1", 20), 40)
+        self.assertEqual(domain.accepted_until(s, "d1", "A1", 30), 40)
+        self.assertEqual(domain.accepted_until(s, "d1", "A1", 40), 40)
+        self.assertEqual(domain.accepted_until(s, "d1", "A1", 41), None)
+        self.assertEqual(domain.accepted_until(s, "d1", "A1", 49), None)
+        self.assertEqual(domain.accepted_until(s, "d1", "A1", 50), 60)
+        self.assertEqual(domain.accepted_until(s, "d1", "A1", 60), 60)
+        self.assertEqual(domain.accepted_until(s, "d1", "A1", 61), None)
+        s["acceptances"][("d1", "A1")] = [(12, 40), (20, 60)]
+        self.assertEqual(domain.accepted_until(s, "d1", "A1", 25), 60)
+        self.assertEqual(domain.accepted_until({}, "d1", "A1", 0), None)
+        self.release("libz", "1.0.0", 0)
+        self.scan("d1", [("libz", "1.0.0")], 1)
+        self.advisory("A1", day=1, severity=75, ranges=[
+            {"introduced": None, "fixed": None}])
+        self.s["day"] = 1
+        before = copy.deepcopy(self.s)
+        with self.assertRaises(Error) as caught:
+            domain.apply(self.s, "acceptances", "", {
+                "deployment_id": "missing", "advisory_id": "A1",
+                "until": 40, "day": 12,
+            })
+        self.assertEqual((caught.exception.status, caught.exception.code),
+                         (404, "not_found"))
+        self.assertEqual(self.s, before)
+        with self.assertRaises(Error) as caught:
+            domain.apply(self.s, "acceptances", "", {
+                "deployment_id": "d1", "advisory_id": "unknown",
+                "until": 40, "day": 12,
+            })
+        self.assertEqual((caught.exception.status, caught.exception.code),
+                         (409, "not_exposed"))
+        self.assertEqual(self.s, before)
+        with self.assertRaises(Error) as caught:
+            domain.apply(self.s, "acceptances", "", {
+                "deployment_id": "d2", "advisory_id": "A1",
+                "until": 40, "day": 12,
+            })
+        self.assertEqual((caught.exception.status, caught.exception.code),
+                         (409, "not_exposed"))
+        result = self.apply_action("acceptances", "", {
+            "deployment_id": "d1", "advisory_id": "A1",
+            "until": 40, "day": 12,
+        })
+        self.assertEqual(result, {
+            "acceptance": {
+                "deployment_id": "d1", "advisory_id": "A1",
+                "from": 12, "until": 40,
+            },
+        })
+        self.assertEqual(self.s["acceptances"][("d1", "A1")], [(12, 40)])
+        self.s["day"] = 35
+        row = domain.exposures(self.s, "t1", {})["exposures"][0]
+        self.assertEqual(row["accepted_until"], 40)
+        self.assertFalse(row["overdue"])
+        self.assertEqual(row["fix_by"], 31)
+        summary = domain.summary(self.s)
+        self.assertEqual((summary["risk"], summary["overdue"]), (0, 0))
+        self.s["day"] = 40
+        self.assertEqual(domain.summary(self.s)["risk"], 0)
+        self.s["day"] = 41
+        row = domain.exposures(self.s, "t1", {})["exposures"][0]
+        self.assertIsNone(row["accepted_until"])
+        self.assertTrue(row["overdue"])
+        self.assertEqual(domain.summary(self.s)["risk"], 3 * 75 * 5)
+        self.assertEqual(domain.summary(self.s)["overdue"], 1)
+        self.apply_action("acceptances", "", {
+            "deployment_id": "d1", "advisory_id": "A1",
+            "until": 60, "day": 42,
+        })
+        self.assertEqual(self.s["acceptances"][("d1", "A1")],
+                         [(12, 40), (42, 60)])
+        self.apply_action("withdrawal", "A1", {"day": 43})
+        self.assertEqual(self.s["open"], {})
+        with self.assertRaises(Error) as caught:
+            domain.apply(self.s, "acceptances", "", {
+                "deployment_id": "d1", "advisory_id": "A1",
+                "until": 60, "day": 43,
+            })
+        self.assertEqual((caught.exception.status, caught.exception.code),
+                         (409, "not_exposed"))
+
+    def test_stage4_history_amendments_withdrawal_and_since(self):
+        self.release("libz", "1.0.0", 0)
+        self.release("libz", "1.2.0", 0)
+        self.apply_action("advisories", None, {
+            "advisory_id": "A1", "package": "libz",
+            "ranges": [{"introduced": "1.0.0", "fixed": "1.2.0"}],
+            "severity": 75, "likelihood": 10, "day": 1,
+        })
+        self.apply_action("scans", "d1", {
+            "day": 2,
+            "packages": [{"package": "libz", "version": "1.0.0"}],
+        })
+        row2 = domain.exposures(domain.at(self.s, 2), "t1", {})["exposures"][0]
+        self.assertEqual((row2["opened_day"], row2["fix_by"], row2["overdue"],
+                          row2["exploited"]), (2, 32, False, False))
+        self.assertEqual(domain.summary(domain.at(self.s, 2))["risk"], 3 * 75)
+        # Severity amendment on day 5 changes fix_by on days read >= 5.
+        self.apply_action("amendments", "A1", {"day": 5, "severity": 95,
+                                               "ranges": [
+            {"introduced": "1.0.0", "fixed": "1.2.0"}]})
+        row4 = domain.exposures(domain.at(self.s, 4), "t1", {})["exposures"][0]
+        self.assertEqual((row4["fix_by"], row4["overdue"]), (32, False))
+        row5 = domain.exposures(domain.at(self.s, 5), "t1", {})["exposures"][0]
+        self.assertEqual((row5["fix_by"], row5["overdue"]), (9, False))
+        # Range amendment closes on day 6; next amendment reopens on day 7.
+        self.apply_action("amendments", "A1", {"day": 6, "ranges": [
+            {"introduced": "1.2.0", "fixed": "2.0.0"}]})
+        self.assertEqual(domain.exposures(domain.at(self.s, 5), "t1", {})
+                         ["exposures"][0]["opened_day"], 2)
+        self.assertEqual(domain.exposures(domain.at(self.s, 6), "t1", {}),
+                         {"exposures": [], "has_more": False})
+        self.apply_action("amendments", "A1", {"day": 7, "ranges": [
+            {"introduced": "1.0.0", "fixed": "1.2.0"}]})
+        row7 = domain.exposures(domain.at(self.s, 7), "t1", {})["exposures"][0]
+        self.assertEqual((row7["opened_day"], row7["fix_by"]),
+                         (7, 14))
+        # Exploit found late on day 8 with since day 3.
+        self.apply_action("exploited", "A1", {"day": 8, "since": 3})
+        self.assertFalse(domain.exposures(domain.at(self.s, 2), "t1", {})
+                         ["exposures"][0]["exploited"])
+        row3 = domain.exposures(domain.at(self.s, 3), "t1", {})["exposures"][0]
+        self.assertTrue(row3["exploited"])
+        self.assertEqual(domain.summary(domain.at(self.s, 3))["risk"],
+                         3 * 75 * 10)
+        self.assertEqual(domain.summary(domain.at(self.s, 5))["risk"],
+                         3 * 95 * 10)
+        self.assertEqual(domain.summary(domain.at(self.s, 7))["risk"],
+                         3 * 95 * 10)
+        self.apply_action("withdrawal", "A1", {"day": 9})
+        self.assertEqual(len(domain.exposures(domain.at(self.s, 8), "t1", {})
+                             ["exposures"]), 1)
+        self.assertEqual(domain.exposures(domain.at(self.s, 9), "t1", {}),
+                         {"exposures": [], "has_more": False})
+        # Known=7 excludes the day-8 exploit flag; known=8 includes it.
+        known7 = domain.at(self.s, 3, known=7)
+        k7row = domain.exposures(known7, "t1", {})["exposures"][0]
+        self.assertFalse(k7row["exploited"])
+        self.assertEqual(domain.summary(known7)["exploited_open"], 0)
+        self.assertEqual(domain.summary(known7)["risk"], 3 * 75)
+        known8 = domain.at(self.s, 3, known=8)
+        k8row = domain.exposures(known8, "t1", {})["exposures"][0]
+        self.assertTrue(k8row["exploited"])
+        self.assertEqual(k8row["fix_by"], 32)
+        self.assertEqual(domain.summary(known8)["exploited_open"], 1)
+        self.assertEqual(domain.summary(known8)["risk"], 3 * 75 * 10)
+
+    def test_stage4_late_scan_correction_and_known(self):
+        self.release("libz", "1.0.0", 0)
+        self.release("libz", "1.1.0", 0)
+        self.release("libz", "1.2.0", 0)
+        self.apply_action("advisories", None, {
+            "advisory_id": "A1", "package": "libz",
+            "ranges": [{"introduced": "1.0.0", "fixed": "1.2.0"}],
+            "severity": 75, "likelihood": 10, "day": 1,
+        })
+        self.apply_action("scans", "d1", {
+            "day": 2,
+            "packages": [{"package": "libz", "version": "1.0.0"}],
+        })
+        self.apply_action("scans", "d1", {
+            "day": 5,
+            "packages": [{"package": "libz", "version": "1.2.0"}],
+        })
+        self.assertEqual(self.s["open"], {})
+        self.assertEqual(self.s["deployments"]["d1"]["last_scan_day"], 5)
+        result = domain.apply(self.s, "scans", "d1", {
+            "day": 3,
+            "packages": [{"package": "libz", "version": "1.1.0"}],
+        })
+        # d1 still runs the later day-5 scan now; response is latest deployment.
+        self.assertEqual(result["deployment"]["last_scan_day"], 5)
+        self.assertEqual(result["deployment"]["packages"][0]["version"], "1.2.0")
+        self.assertEqual(self.s["deployments"]["d1"]["last_scan_day"], 5)
+        self.assertEqual(self.s["open"], {})
+        row3 = domain.exposures(domain.at(self.s, 3), "t1", {})["exposures"][0]
+        self.assertEqual((row3["version"], row3["opened_day"], row3["fix_by"]),
+                         ("1.1.0", 2, 32))
+        row2 = domain.exposures(domain.at(self.s, 2), "t1", {})["exposures"][0]
+        self.assertEqual(row2["version"], "1.0.0")
+        self.assertEqual(domain.exposures(domain.at(self.s, 5), "t1", {}),
+                         {"exposures": [], "has_more": False})
+        # d2 has no later scan, so the late scan becomes its live scan.
+        self.apply_action("scans", "d2", {
+            "day": 2,
+            "packages": [{"package": "libz", "version": "1.0.0"}],
+        })
+        result = self.apply_action("scans", "d2", {
+            "day": 3,
+            "packages": [{"package": "libz", "version": "1.1.0"}],
+        })
+        self.assertEqual(result["deployment"]["last_scan_day"], 3)
+        self.assertEqual(result["deployment"]["packages"][0]["version"], "1.1.0")
+        self.assertEqual(self.s["deployments"]["d2"]["last_scan_day"], 3)
+        self.assertIn(("d2", "A1"), self.s["open"])
+        row_live = next(r for r in domain.exposures(self.s, None, {})["exposures"]
+                        if r["deployment_id"] == "d2")
+        self.assertEqual(row_live["version"], "1.1.0")
+        # Known excludes the late scan dated 3 accepted after the day-5 scan.
+        view_know3 = domain.at(self.s, 3, known=4)
+        dep = domain.deployment(view_know3, "d1")
+        self.assertEqual((dep["last_scan_day"], dep["packages"][0]["version"]),
+                         (2, "1.0.0"))
+        view_know5 = domain.at(self.s, 3, known=5)
+        dep = domain.deployment(view_know5, "d1")
+        self.assertEqual(dep["last_scan_day"], 3)
+        self.assertEqual(dep["packages"][0]["version"], "1.1.0")
 
 
 

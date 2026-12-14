@@ -357,7 +357,7 @@ class ExposureServiceTest(unittest.TestCase):
         self.assertError(st, body, 409, "stale_time")
 
         st, body, _, _ = self.scan(
-            "d1", 14, [{"package": "libz", "version": "9.9.9"}], key="stale-unk-rel"
+            "d1", 0, [{"package": "libz", "version": "9.9.9"}], key="stale-unk-rel"
         )
         self.assertError(st, body, 409, "stale_time")
 
@@ -1966,6 +1966,476 @@ class ExposureServiceTest(unittest.TestCase):
         self.assertEqual(st, 200)
         st, body, _, _ = self.client.req("GET", "/summary?as_of=9", token="s2-ops")
         self.assertError(st, body, 422, "validation_failed")
+
+
+    def test_amendments_withdrawal_exploit_since_and_idempotency(self):
+        self.release("libz", "1.0.0", 0)
+        self.scan("d1", 1, [{"package": "libz", "version": "1.0.0"}])
+        st, body, _, _ = self.advisory(
+            "A1", "libz", [{"introduced": "1.0.0", "fixed": "1.2.0"}],
+            75, 10, 2,
+        )
+        self.assertEqual(st, 201)
+        self.assertIsNone(body["advisory"]["amended_day"])
+        self.assertIsNone(body["advisory"]["withdrawn_day"])
+        st, body, _, _ = self.client.req(
+            "POST", "/advisories/A1/amendments", token=self.scanner,
+            body={"day": 3, "severity": 95}, key="amend-forbidden",
+        )
+        self.assertError(st, body, 403, "forbidden")
+        st, body, _, _ = self.client.req(
+            "POST", "/advisories/A1/amendments", token=self.feed,
+            body={"day": 3, "severity": 95},
+        )
+        self.assertError(st, body, 422, "validation_failed")
+        st, body, _, _ = self.client.req(
+            "POST", "/advisories/nope/amendments", token=self.feed,
+            body="{bad", key="amend-missing",
+        )
+        self.assertError(st, body, 404, "not_found")
+        for bad_body in (
+            {"day": 3},
+            {"day": 3, "severity": 101},
+            {"day": 3, "severity": True},
+            {"day": 3, "ranges": []},
+            {"day": 3, "ranges": [{"introduced": "1.0",
+                                   "fixed": "2.0.0"}]},
+            {"day": 3, "ranges": [{"introduced": "1.0.0",
+                                   "fixed": "1.0.0"}]},
+            {"day": 3, "severity": 50, "extra": 1},
+            {"day": -1, "severity": 50},
+        ):
+            st, body, _, _ = self.client.req(
+                "POST", "/advisories/A1/amendments", token=self.feed,
+                body=bad_body, key=self.next_key("amend-bad"),
+            )
+            self.assertError(st, body, 422, "validation_failed")
+
+        amend_body = {"day": 3, "severity": 95}
+        st, body, _, _ = self.client.req(
+            "POST", "/advisories/A1/amendments", token=self.feed,
+            body=amend_body, key="amend-1",
+        )
+        self.assertEqual(st, 200)
+        self.assertEqual(body["advisory"]["severity"], 95)
+        self.assertEqual(body["advisory"]["ranges"], [
+            {"introduced": "1.0.0", "fixed": "1.2.0"}])
+        self.assertEqual(body["advisory"]["amended_day"], 3)
+        self.assertIsNone(body["advisory"]["withdrawn_day"])
+        st2, body2, _, _ = self.client.req(
+            "POST", "/advisories/A1/amendments", token=self.feed,
+            body=amend_body, key="amend-1",
+        )
+        self.assertEqual((st2, body2), (200, body))
+        st, body, _, _ = self.client.req(
+            "POST", "/advisories/A1/amendments", token=self.feed,
+            body={"day": 3, "severity": 90}, key="amend-1",
+        )
+        self.assertError(st, body, 409, "idempotency_key_reuse")
+        st, body, _, _ = self.client.req("GET", "/exposures", token=self.t1)
+        self.assertEqual(st, 200)
+        row = body["exposures"][0]
+        self.assertEqual((row["opened_day"], row["fix_by"],
+                          row["overdue"], row["accepted_until"]),
+                         (2, 9, False, None))
+        st, body, _, _ = self.client.req("GET", "/summary", token=self.ops)
+        self.assertEqual(body["risk"], 3 * 95)
+        self.assertEqual(body["open_exposures"], 1)
+
+        st, body, _, _ = self.client.req(
+            "POST", "/advisories/A1/amendments", token=self.feed,
+            body={"day": 4, "ranges": [
+                {"introduced": "1.2.0", "fixed": "2.0.0"}]},
+            key="amend-close",
+        )
+        self.assertEqual(st, 200)
+        self.assertEqual(body["advisory"]["amended_day"], 4)
+        st, body, _, _ = self.client.req("GET", "/exposures", token=self.t1)
+        self.assertEqual(body, {"exposures": [], "has_more": False})
+        st, body, _, _ = self.client.req("GET", "/summary", token=self.ops)
+        self.assertEqual((body["open_exposures"], body["risk"]), (0, 0))
+
+        st, body, _, _ = self.client.req(
+            "POST", "/advisories/A1/amendments", token=self.feed,
+            body={"day": 5, "severity": 50, "ranges": [
+                {"introduced": "1.0.0", "fixed": "1.2.0"}]},
+            key="amend-reopen",
+        )
+        self.assertEqual(st, 200)
+        self.assertEqual((body["advisory"]["severity"],
+                          body["advisory"]["amended_day"]), (50, 5))
+        st, body, _, _ = self.client.req("GET", "/exposures", token=self.t1)
+        row = body["exposures"][0]
+        self.assertEqual((row["opened_day"], row["fix_by"]), (5, 95))
+
+        st, body, _, _ = self.client.req(
+            "POST", "/advisories/A1/exploited", token=self.feed,
+            body={"day": 8, "since": 0}, key="exploit-before",
+        )
+        self.assertError(st, body, 409, "before_publication")
+        for bad_body in (
+            {"day": 8, "since": 9}, {"day": 8, "since": -1},
+            {"day": 8, "since": True}, {"day": 8, "since": 5.0},
+            {"day": 8, "since": 5, "extra": 1}, {"since": 5},
+        ):
+            st, body, _, _ = self.client.req(
+                "POST", "/advisories/A1/exploited", token=self.feed,
+                body=bad_body, key=self.next_key("exploit-bad"),
+            )
+            self.assertError(st, body, 422, "validation_failed")
+        st, body, _, _ = self.client.req(
+            "POST", "/advisories/A1/exploited", token=self.feed,
+            body={"day": 8, "since": 5},
+        )
+        self.assertError(st, body, 422, "validation_failed")
+        exploit_body = {"day": 8, "since": 5}
+        st, body, _, _ = self.client.req(
+            "POST", "/advisories/A1/exploited", token=self.feed,
+            body=exploit_body, key="exploit-since",
+        )
+        self.assertEqual(st, 200)
+        self.assertEqual(body["advisory"]["exploited_day"], 5)
+        st2, body2, _, _ = self.client.req(
+            "POST", "/advisories/A1/exploited", token=self.feed,
+            body=exploit_body, key="exploit-since",
+        )
+        self.assertEqual((st2, body2), (200, body))
+        st, body, _, _ = self.client.req("GET", "/exposures", token=self.t1)
+        self.assertTrue(body["exposures"][0]["exploited"])
+        st, body, _, _ = self.client.req("GET", "/summary", token=self.ops)
+        self.assertEqual((body["exploited_open"], body["risk"]),
+                         (1, 3 * 50 * 10))
+
+        st, body, _, _ = self.client.req(
+            "POST", "/advisories/A1/withdrawal", token=self.feed,
+            body={"day": 9}, key="withdraw-1",
+        )
+        self.assertEqual(st, 200)
+        self.assertEqual(body["advisory"]["withdrawn_day"], 9)
+        self.assertEqual(body["advisory"]["amended_day"], 5)
+        st2, body2, _, _ = self.client.req(
+            "POST", "/advisories/A1/withdrawal", token=self.feed,
+            body={"day": 9}, key="withdraw-1",
+        )
+        self.assertEqual((st2, body2), (200, body))
+        st, body, _, _ = self.client.req("GET", "/exposures", token=self.t1)
+        self.assertEqual(body, {"exposures": [], "has_more": False})
+        st, body, _, _ = self.client.req("GET", "/summary", token=self.ops)
+        self.assertEqual((body["open_exposures"], body["risk"]), (0, 0))
+        st, body, _, _ = self.client.req(
+            "POST", "/advisories/A1/amendments", token=self.feed,
+            body={"day": 8, "severity": 20}, key="amend-stale",
+        )
+        self.assertError(st, body, 409, "stale_time")
+        st, body, _, _ = self.client.req(
+            "POST", "/advisories/A1/withdrawal", token=self.feed,
+            body={"day": 10}, key="withdraw-again",
+        )
+        self.assertError(st, body, 409, "withdrawn")
+        st, body, _, _ = self.client.req(
+            "POST", "/advisories/A1/amendments", token=self.feed,
+            body={"day": 10, "severity": 20}, key="amend-withdrawn",
+        )
+        self.assertError(st, body, 409, "withdrawn")
+        st2, body2, _, _ = self.client.req(
+            "POST", "/advisories/A1/amendments", token=self.feed,
+            body={"day": 10, "severity": 20}, key="amend-withdrawn",
+        )
+        self.assertEqual((st2, body2), (st, body))
+        st, body, _, _ = self.client.req(
+            "POST", "/advisories/A1/exploited", token=self.feed,
+            body={"day": 10}, key="exploit-withdrawn",
+        )
+        self.assertError(st, body, 409, "withdrawn")
+        st, body, _, _ = self.client.req(
+            "POST", "/advisories/nope/withdrawal", token=self.feed,
+            body={"day": 10}, key="withdraw-missing",
+        )
+        self.assertError(st, body, 404, "not_found")
+        st, body, _, _ = self.client.req(
+            "GET", "/advisories/A1", token=self.ops,
+        )
+        self.assertEqual(st, 200)
+        self.assertEqual(body["advisory"]["withdrawn_day"], 9)
+        # Known-time view of the late exploit flag: known 7 excludes the
+        # day-8 flag, known 8 includes it; severity at as_of 6 is 50.
+        for known, exploited, risk in ((7, False, 3 * 50),
+                                       (8, True, 3 * 50 * 10)):
+            st, body, _, _ = self.client.req(
+                "GET", f"/exposures?as_of=6&known={known}", token=self.t1)
+            self.assertEqual(st, 200)
+            self.assertEqual(body["exposures"][0]["exploited"], exploited)
+            st, body, _, _ = self.client.req(
+                "GET", f"/summary?as_of=6&known={known}", token=self.ops)
+            self.assertEqual(st, 200)
+            self.assertEqual(body["day"], 6)
+            self.assertEqual(body["exploited_open"], 1 if exploited else 0)
+            self.assertEqual(body["risk"], risk)
+
+    def test_late_scans_known_cutoff_and_as_of_validation(self):
+        for version in ("1.0.0", "1.1.0", "1.2.0"):
+            self.release("libz", version, 0)
+        self.advisory("A1", "libz", [
+            {"introduced": "1.0.0", "fixed": "1.2.0"}], 90, 0, 1)
+        self.scan("d1", 2, [{"package": "libz", "version": "1.0.0"}])
+        self.scan("d1", 5, [{"package": "libz", "version": "1.2.0"}])
+        st, body, _, _ = self.client.req(
+            "POST", "/deployments/d2/changes", token=self.ops,
+            body={"day": 10, "criticality": 4}, key="raise-day-10",
+        )
+        self.assertEqual(st, 200)
+        st, body, _, _ = self.scan(
+            "d1", 3, [{"package": "libz", "version": "1.1.0"}])
+        self.assertEqual(st, 200)
+        self.assertEqual(body["deployment"]["last_scan_day"], 5)
+        self.assertEqual(body["deployment"]["packages"][0]["version"], "1.2.0")
+        st, body, _, _ = self.client.req("GET", "/deployments/d1", token=self.ops)
+        self.assertEqual(body["deployment"]["last_scan_day"], 5)
+        self.assertEqual(body["deployment"]["packages"][0]["version"], "1.2.0")
+        for as_of, expected_version in ((1, None), (2, "1.0.0"),
+                                        (3, "1.1.0"), (4, "1.1.0"),
+                                        (5, None)):
+            st, body, _, _ = self.client.req(
+                "GET", f"/exposures?deployment_id=d1&as_of={as_of}",
+                token=self.ops)
+            self.assertEqual(st, 200)
+            rows = body["exposures"]
+            if expected_version is None:
+                self.assertEqual(rows, [], as_of)
+            else:
+                self.assertEqual(len(rows), 1, as_of)
+                self.assertEqual(rows[0]["version"], expected_version, as_of)
+                self.assertEqual((rows[0]["opened_day"], rows[0]["fix_by"]),
+                                 (2, 9), as_of)
+        st, body, _, _ = self.client.req(
+            "GET", "/exposures?deployment_id=d1&as_of=3&known=4",
+            token=self.ops)
+        self.assertEqual(body["exposures"][0]["version"], "1.0.0")
+        st, body, _, _ = self.client.req(
+            "GET", "/exposures?deployment_id=d1&as_of=3&known=9",
+            token=self.ops)
+        self.assertEqual(body["exposures"][0]["version"], "1.0.0")
+        st, body, _, _ = self.client.req(
+            "GET", "/exposures?deployment_id=d1&as_of=3&known=10",
+            token=self.ops)
+        self.assertEqual(body["exposures"][0]["version"], "1.1.0")
+        st, body, _, _ = self.client.req(
+            "GET", "/deployments/d1?as_of=3", token=self.ops)
+        self.assertEqual((body["deployment"]["last_scan_day"],
+                          body["deployment"]["packages"][0]["version"]),
+                         (3, "1.1.0"))
+        st, body, _, _ = self.client.req(
+            "GET", "/deployments/d1?as_of=3&known=4", token=self.ops)
+        self.assertError(st, body, 422, "validation_failed")
+        st, body, _, _ = self.client.req(
+            "GET", "/summary?as_of=3&known=4", token=self.ops)
+        self.assertEqual(st, 200)
+        self.assertEqual((body["day"], body["open_exposures"],
+                          body["risk"]), (3, 1, 3 * 90))
+
+        # A late scan newer than earlier scans and below the high day becomes
+        # the live scan for that deployment.
+        self.scan("d2", 4, [{"package": "libz", "version": "1.0.0"}])
+        st, body, _, _ = self.scan(
+            "d2", 6, [{"package": "libz", "version": "1.1.0"}])
+        self.assertEqual(st, 200)
+        self.assertEqual((body["deployment"]["last_scan_day"],
+                          body["deployment"]["packages"][0]["version"]),
+                         (6, "1.1.0"))
+        st, body, _, _ = self.client.req(
+            "GET", "/exposures?deployment_id=d2", token=self.ops)
+        row = body["exposures"][0]
+        self.assertEqual((row["version"], row["opened_day"], row["fix_by"]),
+                         ("1.1.0", 4, 11))
+        # Stale scan boundary: high day 25 allows scans >= 11 only.
+        self.client.req(
+            "POST", "/deployments/d1/changes", token=self.ops,
+            body={"day": 25, "criticality": 3}, key="raise-day-25",
+        )
+        st, body, _, _ = self.scan(
+            "d2", 10, [{"package": "libz", "version": "1.2.0"}])
+        self.assertError(st, body, 409, "stale_time")
+        st, body, _, _ = self.scan(
+            "d2", 11, [{"package": "libz", "version": "1.2.0"}])
+        self.assertEqual(st, 200)
+        self.assertEqual((body["deployment"]["last_scan_day"],
+                          body["deployment"]["packages"][0]["version"]),
+                         (11, "1.2.0"))
+        st, body, _, _ = self.client.req(
+            "GET", "/exposures?deployment_id=d2", token=self.ops)
+        self.assertEqual(body["exposures"], [])
+
+        # as_of / known syntax and bounds.
+        for bad in (
+            "/exposures?as_of=-1", "/exposures?as_of=26",
+            "/exposures?as_of=x", "/exposures?as_of=",
+            "/exposures?as_of=1.0", "/summary?as_of=abc",
+            "/exposures?known=5", "/summary?known=5",
+            "/exposures?as_of=5&known=4",
+            "/exposures?as_of=5&known=26",
+            "/exposures?as_of=5&known=",
+            "/summary?as_of=5&known=x",
+        ):
+            st, body, _, _ = self.client.req("GET", bad, token=self.ops)
+            self.assertError(st, body, 422, "validation_failed")
+        for good in ("/exposures?as_of=0", "/exposures?as_of=25",
+                     "/exposures?as_of=5&known=5",
+                     "/summary?as_of=5&known=25",
+                     "/deployments/d1?as_of=25"):
+            st, _, _, _ = self.client.req("GET", good, token=self.ops)
+            self.assertEqual(st, 200, good)
+
+    def test_acceptances_http_and_accepted_risk(self):
+        self.release("libz", "1.0.0", 0)
+        self.scan("d1", 1, [{"package": "libz", "version": "1.0.0"}])
+        self.advisory("A1", "libz", [
+            {"introduced": None, "fixed": None}], 75, 0, 1)
+        for bad_body in (
+            {"deployment_id": "d1", "advisory_id": "A1", "day": 2},
+            {"deployment_id": "d1", "advisory_id": "A1", "until": 40},
+            {"deployment_id": "d1", "advisory_id": "A1",
+             "until": 1, "day": 2},
+            {"deployment_id": "bad id", "advisory_id": "A1",
+             "until": 40, "day": 2},
+            {"deployment_id": "d1", "advisory_id": "A1",
+             "until": 40, "day": 2, "extra": 1},
+        ):
+            st, body, _, _ = self.client.req(
+                "POST", "/acceptances", token=self.t1, body=bad_body,
+                key=self.next_key("acc-bad"),
+            )
+            self.assertError(st, body, 422, "validation_failed")
+        st, body, _, _ = self.client.req(
+            "POST", "/acceptances", token=self.scanner,
+            body={"deployment_id": "d1", "advisory_id": "A1",
+                  "until": 40, "day": 2}, key="acc-forbidden",
+        )
+        self.assertError(st, body, 403, "forbidden")
+        st, body, _, _ = self.client.req(
+            "POST", "/acceptances", token=self.t1,
+            body={"deployment_id": "d1", "advisory_id": "A1",
+                  "until": 40, "day": 2},
+        )
+        self.assertError(st, body, 422, "validation_failed")
+        st, body, _, _ = self.client.req(
+            "POST", "/acceptances", token=self.t1,
+            body={"deployment_id": "d3", "advisory_id": "A1",
+                  "until": 40, "day": 0}, key="acc-stale-other",
+        )
+        self.assertError(st, body, 409, "stale_time")
+        st, body, _, _ = self.client.req(
+            "POST", "/acceptances", token=self.t1,
+            body={"deployment_id": "d3", "advisory_id": "A1",
+                  "until": 40, "day": 2}, key="acc-other-team",
+        )
+        self.assertError(st, body, 404, "not_found")
+        st, body, _, _ = self.client.req(
+            "POST", "/acceptances", token=self.ops,
+            body={"deployment_id": "missing", "advisory_id": "A1",
+                  "until": 40, "day": 2}, key="acc-missing-dep",
+        )
+        self.assertError(st, body, 404, "not_found")
+        for advisory_id in ("missing",):
+            st, body, _, _ = self.client.req(
+                "POST", "/acceptances", token=self.ops,
+                body={"deployment_id": "d1", "advisory_id": advisory_id,
+                      "until": 40, "day": 2}, key="acc-unknown-adv",
+            )
+            self.assertError(st, body, 409, "not_exposed")
+        st, body, _, _ = self.client.req(
+            "POST", "/acceptances", token=self.ops,
+            body={"deployment_id": "d2", "advisory_id": "A1",
+                  "until": 40, "day": 2}, key="acc-not-open",
+        )
+        self.assertError(st, body, 409, "not_exposed")
+        accept_body = {"deployment_id": "d1", "advisory_id": "A1",
+                       "until": 40, "day": 2}
+        st, body, _, _ = self.client.req(
+            "POST", "/acceptances", token=self.t1, body=accept_body,
+            key="acc-1",
+        )
+        self.assertEqual(st, 201)
+        self.assertEqual(body, {
+            "acceptance": {"deployment_id": "d1", "advisory_id": "A1",
+                           "from": 2, "until": 40},
+        })
+        st2, body2, _, _ = self.client.req(
+            "POST", "/acceptances", token=self.t1, body=accept_body,
+            key="acc-1",
+        )
+        self.assertEqual((st2, body2), (201, body))
+        st, body, _, _ = self.client.req(
+            "POST", "/acceptances", token=self.t1,
+            body={"deployment_id": "d1", "advisory_id": "A1",
+                  "until": 41, "day": 2}, key="acc-1",
+        )
+        self.assertError(st, body, 409, "idempotency_key_reuse")
+        refuse_body = {"deployment_id": "d2", "advisory_id": "A1",
+                       "until": 40, "day": 2}
+        st, body, _, _ = self.client.req(
+            "POST", "/acceptances", token=self.t1, body=refuse_body,
+            key="acc-refuse",
+        )
+        self.assertError(st, body, 409, "not_exposed")
+        st2, body2, _, _ = self.client.req(
+            "POST", "/acceptances", token=self.t1, body=refuse_body,
+            key="acc-refuse",
+        )
+        self.assertEqual((st2, body2), (st, body))
+
+        st, body, _, _ = self.client.req("GET", "/summary", token=self.ops)
+        self.assertEqual((body["day"], body["open_exposures"],
+                          body["overdue"], body["risk"]), (2, 1, 0, 0))
+        st, body, _, _ = self.client.req("GET", "/exposures", token=self.t1)
+        row = body["exposures"][0]
+        self.assertEqual((row["accepted_until"], row["overdue"],
+                          row["fix_by"]), (40, False, 31))
+
+        self.client.req(
+            "POST", "/deployments/d1/changes", token=self.ops,
+            body={"day": 35, "criticality": 3}, key="day35",
+        )
+        st, body, _, _ = self.client.req(
+            "POST", "/acceptances", token=self.ops,
+            body={"deployment_id": "d1", "advisory_id": "A1",
+                  "until": 60, "day": 35}, key="acc-2",
+        )
+        self.assertEqual(st, 201)
+        self.assertEqual(body["acceptance"]["from"], 35)
+        st, body, _, _ = self.client.req("GET", "/exposures", token=self.t1)
+        self.assertEqual((body["exposures"][0]["accepted_until"],
+                          body["exposures"][0]["overdue"]), (60, False))
+        st, body, _, _ = self.client.req("GET", "/summary", token=self.ops)
+        self.assertEqual((body["day"], body["risk"], body["overdue"]),
+                         (35, 0, 0))
+
+        # Historical acceptance intervals are filtered by day read.
+        for as_of, expected_until in ((1, None), (2, 40), (34, 40),
+                                      (35, 60)):
+            st, body, _, _ = self.client.req(
+                "GET", f"/exposures?as_of={as_of}", token=self.t1)
+            self.assertEqual(st, 200)
+            self.assertEqual(body["exposures"][0]["accepted_until"],
+                             expected_until, as_of)
+        st, body, _, _ = self.client.req(
+            "GET", "/summary?as_of=1", token=self.ops)
+        self.assertEqual((body["day"], body["overdue"], body["risk"]),
+                         (1, 0, 3 * 75))
+        st, body, _, _ = self.client.req(
+            "GET", "/summary?as_of=2", token=self.ops)
+        self.assertEqual((body["day"], body["risk"]), (2, 0))
+
+        self.client.req(
+            "POST", "/deployments/d1/changes", token=self.ops,
+            body={"day": 61, "criticality": 3}, key="day61",
+        )
+        st, body, _, _ = self.client.req("GET", "/exposures", token=self.t1)
+        row = body["exposures"][0]
+        self.assertEqual((row["accepted_until"], row["overdue"]),
+                         (None, True))
+        st, body, _, _ = self.client.req("GET", "/summary", token=self.ops)
+        self.assertEqual((body["day"], body["overdue"], body["risk"]),
+                         (61, 1, 3 * 75 * 5))
 
 
 if __name__ == "__main__":
