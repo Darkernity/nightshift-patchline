@@ -1,11 +1,14 @@
 """Domain operations for the Exposure service (stage 1)."""
 import copy
 import re
+from bisect import bisect_left, bisect_right, insort
+from functools import lru_cache
 
 from validation import Error, check, version, valid_id
 
 _QUERY_KEYS = ("deployment_id", "limit", "after")
 _LIMIT_RE = re.compile(r"[0-9]+\Z")
+_parse_version = lru_cache(maxsize=65536)(version)
 
 
 def _copy(value):
@@ -24,45 +27,88 @@ def _fix_by(severity, opened_day):
     return opened_day + span
 
 
-def _run_version(deployment, package):
-    for item in deployment["packages"]:
-        if item["package"] == package:
-            return item["version"]
-    return None
+def _dep_packages(s, deployment_id):
+    cache = s.get("_dep_pkg")
+    if cache is None:
+        cache = {}
+        s["_dep_pkg"] = cache
+    mapping = cache.get(deployment_id)
+    if mapping is None:
+        mapping = {
+            item["package"]: item["version"]
+            for item in s["deployments"][deployment_id]["packages"]
+        }
+        cache[deployment_id] = mapping
+    return mapping
 
 
-def contains(advisory, version_text):
-    """Return True when version_text lies in at least one range of advisory."""
-    candidate = version(version_text)
-    for interval in advisory["ranges"]:
-        introduced = interval.get("introduced")
-        fixed = interval.get("fixed")
-        if introduced is not None and candidate < version(introduced):
-            continue
-        if fixed is not None and candidate >= version(fixed):
-            continue
-        return True
-    return False
+def _advisory_index(s):
+    cache = s.get("_adv_by_pkg")
+    if cache is None:
+        cache = {}
+        for advisory_id, advisory in s["advisories"].items():
+            cache.setdefault(advisory["package"], []).append(advisory_id)
+        s["_adv_by_pkg"] = cache
+    return cache
 
 
-def _open_exposure(s, deployment_id, advisory_id, day):
+def _open_index(s):
+    cache = s.get("_open_by_dep")
+    if cache is None:
+        cache = {}
+        for deployment_id, advisory_id in s["open"]:
+            cache.setdefault(deployment_id, []).append(advisory_id)
+        for ids in cache.values():
+            ids.sort()
+        s["_open_by_dep"] = cache
+    return cache
+
+
+def _summary_changed(s):
+    s.pop("_summary_cache", None)
+
+
+def _record_open(s, deployment_id, advisory_id, day):
     advisory = s["advisories"][advisory_id]
     s["open"][(deployment_id, advisory_id)] = {
         "opened_day": day,
         "fix_by": _fix_by(advisory["severity"], day),
     }
+    cache = s.get("_open_by_dep")
+    if cache is not None:
+        ids = cache.setdefault(deployment_id, [])
+        position = bisect_left(ids, advisory_id)
+        if position == len(ids) or ids[position] != advisory_id:
+            insort(ids, advisory_id)
+    _summary_changed(s)
 
 
-def _recompute_deployment(s, deployment_id, day):
-    deployment = s["deployments"][deployment_id]
-    for advisory_id, advisory in s["advisories"].items():
-        ran = _run_version(deployment, advisory["package"])
-        holds = ran is not None and contains(advisory, ran)
-        key = (deployment_id, advisory_id)
-        if holds and key not in s["open"]:
-            _open_exposure(s, deployment_id, advisory_id, day)
-        elif not holds and key in s["open"]:
-            del s["open"][key]
+def _record_close(s, deployment_id, advisory_id):
+    del s["open"][(deployment_id, advisory_id)]
+    cache = s.get("_open_by_dep")
+    if cache is not None:
+        ids = cache.get(deployment_id)
+        if ids is not None:
+            position = bisect_left(ids, advisory_id)
+            if position < len(ids) and ids[position] == advisory_id:
+                ids.pop(position)
+            if not ids:
+                del cache[deployment_id]
+    _summary_changed(s)
+
+
+def contains(advisory, version_text):
+    """Return True when version_text lies in at least one range of advisory."""
+    candidate = _parse_version(version_text)
+    for interval in advisory["ranges"]:
+        introduced = interval.get("introduced")
+        fixed = interval.get("fixed")
+        if introduced is not None and candidate < _parse_version(introduced):
+            continue
+        if fixed is not None and candidate >= _parse_version(fixed):
+            continue
+        return True
+    return False
 
 
 def _apply_releases(s, ident, body):
@@ -100,10 +146,13 @@ def _apply_advisories(s, ident, body):
         "exploited_day": None,
     }
     s["advisories"][advisory_id] = record
-    for deployment_id, deployment in s["deployments"].items():
-        ran = _run_version(deployment, record["package"])
+    package_index = s.get("_adv_by_pkg")
+    if package_index is not None:
+        package_index.setdefault(record["package"], []).append(advisory_id)
+    for deployment_id in s["deployments"]:
+        ran = _dep_packages(s, deployment_id).get(record["package"])
         if ran is not None and contains(record, ran):
-            _open_exposure(s, deployment_id, advisory_id, day)
+            _record_open(s, deployment_id, advisory_id, day)
     return {"advisory": _copy(record)}
 
 
@@ -114,6 +163,7 @@ def _apply_exploited(s, ident, body):
     if advisory["exploited_day"] is not None:
         raise Error(409, "already_exploited", "advisory already exploited")
     advisory["exploited_day"] = body["day"]
+    _summary_changed(s)
     return {"advisory": _copy(advisory)}
 
 
@@ -135,13 +185,37 @@ def _apply_scans(s, ident, body):
         released = s["releases"].get(package)
         if released is None or version_text not in released:
             raise Error(409, "unknown_release", "package version was not released")
-    replacement = [
+
+    old_versions = dict(_dep_packages(s, ident))
+    new_versions = {item["package"]: item["version"] for item in packages}
+    changed_packages = [
+        package for package in set(old_versions) | set(new_versions)
+        if old_versions.get(package) != new_versions.get(package)
+    ]
+    deployment["packages"] = [
         {"package": item["package"], "version": item["version"]}
         for item in sorted(packages, key=lambda entry: entry["package"])
     ]
-    deployment["packages"] = replacement
     deployment["last_scan_day"] = day
-    _recompute_deployment(s, ident, day)
+    if s.get("_dep_pkg") is not None:
+        s["_dep_pkg"][ident] = new_versions
+
+    if changed_packages:
+        advisories = s["advisories"]
+        package_index = _advisory_index(s)
+        for package in changed_packages:
+            version_text = new_versions.get(package)
+            for advisory_id in package_index.get(package, ()):
+                advisory = advisories[advisory_id]
+                holds = (
+                    version_text is not None
+                    and contains(advisory, version_text)
+                )
+                key = (ident, advisory_id)
+                if holds and key not in s["open"]:
+                    _record_open(s, ident, advisory_id, day)
+                elif not holds and key in s["open"]:
+                    _record_close(s, ident, advisory_id)
     return {"deployment": _copy(deployment)}
 
 
@@ -153,6 +227,7 @@ def _apply_changes(s, ident, body):
         deployment["criticality"] = body["criticality"]
     if "windows" in body:
         deployment["windows"] = list(body["windows"])
+    _summary_changed(s)
     return {"deployment": _copy(deployment)}
 
 
@@ -198,22 +273,19 @@ def exposures(s, team, query):
 
     deployment_filter = None
     if "deployment_id" in query:
-        raw = _query_value(query, "deployment_id")
-        if not valid_id(raw):
+        deployment_filter = _query_value(query, "deployment_id")
+        if not valid_id(deployment_filter):
             raise Error(422, "validation_failed", "invalid deployment_id")
-        record = s["deployments"].get(raw)
-        if record is None:
-            raise Error(404, "not_found", "deployment not found")
-        if team is not None and record["team_id"] != team:
-            raise Error(404, "not_found", "deployment not found")
-        deployment_filter = raw
 
     limit = 100
     if "limit" in query:
         raw = _query_value(query, "limit")
         if not _LIMIT_RE.fullmatch(raw):
             raise Error(422, "validation_failed", "invalid limit")
-        limit = int(raw)
+        digits = raw.lstrip("0")
+        if len(digits) > 3:
+            raise Error(422, "validation_failed", "invalid limit")
+        limit = int(digits) if digits else 0
         if limit < 1 or limit > 500:
             raise Error(422, "validation_failed", "invalid limit")
 
@@ -225,27 +297,53 @@ def exposures(s, team, query):
             raise Error(422, "validation_failed", "invalid after cursor")
         after_key = (parts[0], parts[1])
 
+    if deployment_filter is not None:
+        record = s["deployments"].get(deployment_filter)
+        if record is None:
+            raise Error(404, "not_found", "deployment not found")
+        if team is not None and record["team_id"] != team:
+            raise Error(404, "not_found", "deployment not found")
+
+    open_index = _open_index(s)
+    if deployment_filter is not None:
+        if deployment_filter in open_index:
+            deployment_ids = [deployment_filter]
+        else:
+            deployment_ids = []
+    elif team is None:
+        deployment_ids = sorted(open_index)
+    else:
+        deployments = s["deployments"]
+        deployment_ids = sorted(
+            deployment_id for deployment_id in open_index
+            if deployments[deployment_id]["team_id"] == team
+        )
+
     day = s["day"]
     rows = []
-    for (deployment_id, advisory_id), exposure in s["open"].items():
-        record = s["deployments"].get(deployment_id)
-        if record is None:
+    has_more = False
+    for deployment_id in deployment_ids:
+        if after_key is not None and deployment_id < after_key[0]:
             continue
-        if team is not None and record["team_id"] != team:
+        advisory_ids = open_index[deployment_id]
+        if after_key is not None and deployment_id == after_key[0]:
+            start = bisect_right(advisory_ids, after_key[1])
+        else:
+            start = 0
+        if start >= len(advisory_ids):
             continue
-        if deployment_filter is not None and deployment_id != deployment_filter:
-            continue
-        advisory = s["advisories"][advisory_id]
-        version_text = _run_version(record, advisory["package"])
-        if version_text is None:
-            continue
-        key = (deployment_id, advisory_id)
-        if after_key is not None and key <= after_key:
-            continue
-        fix_by = exposure["fix_by"]
-        rows.append((
-            key,
-            {
+        packages = _dep_packages(s, deployment_id)
+        for advisory_id in advisory_ids[start:]:
+            advisory = s["advisories"][advisory_id]
+            version_text = packages.get(advisory["package"])
+            if version_text is None:
+                continue
+            if len(rows) >= limit:
+                has_more = True
+                break
+            exposure = s["open"][(deployment_id, advisory_id)]
+            fix_by = exposure["fix_by"]
+            rows.append({
                 "deployment_id": deployment_id,
                 "advisory_id": advisory_id,
                 "package": advisory["package"],
@@ -254,46 +352,49 @@ def exposures(s, team, query):
                 "fix_by": fix_by,
                 "exploited": advisory["exploited_day"] is not None,
                 "overdue": day > fix_by,
-            },
-        ))
-    rows.sort(key=lambda entry: entry[0])
-    page = rows[:limit]
-    has_more = len(rows) > limit
-    return {
-        "exposures": [item for _, item in page],
-        "has_more": has_more,
-    }
+            })
+        if has_more:
+            break
+    return {"exposures": rows, "has_more": has_more}
 
 
 def summary(s):
     day = s["day"]
+    cache = s.get("_summary_cache")
+    if cache is not None and cache["day"] == day:
+        return dict(cache["value"])
     open_exposures = 0
     overdue = 0
     exploited_open = 0
     risk = 0
+    deployments = s["deployments"]
+    advisories = s["advisories"]
     for (deployment_id, advisory_id), exposure in s["open"].items():
-        record = s["deployments"].get(deployment_id)
-        advisory = s["advisories"].get(advisory_id)
+        record = deployments.get(deployment_id)
+        advisory = advisories.get(advisory_id)
         if record is None or advisory is None:
             continue
         open_exposures += 1
         fix_by = exposure["fix_by"]
         is_overdue = day > fix_by
-        exploited = advisory["exploited_day"] is not None
+        exploited_day = advisory["exploited_day"]
+        exploited = exploited_day is not None
         if is_overdue:
             overdue += 1
         if exploited:
             exploited_open += 1
         weight = record["criticality"] * advisory["severity"]
-        if exploited and advisory["exploited_day"] <= day:
+        if exploited and exploited_day <= day:
             weight *= 10
         if is_overdue:
             weight *= 5
         risk += weight
-    return {
+    value = {
         "day": day,
         "open_exposures": open_exposures,
         "overdue": overdue,
         "exploited_open": exploited_open,
         "risk": risk,
     }
+    s["_summary_cache"] = {"day": day, "value": value}
+    return dict(value)

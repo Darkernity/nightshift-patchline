@@ -791,6 +791,7 @@ class DomainTests(unittest.TestCase):
             {"after": ["d1/A1", "d1/A2"]},
             {"deployment_id": [""]}, {"deployment_id": ["bad id"]},
             {"deployment_id": ["d1", "d2"]},
+            {"limit": ["9" * 5000]}, {"limit": ["1" + "0" * 5000]},
             {"unknown": ["1"]}, {"": ["1"]},
         ):
             with self.assertRaises(Error, msg=repr(query)) as caught:
@@ -828,6 +829,55 @@ class DomainTests(unittest.TestCase):
         self.assertEqual(len(page["exposures"]), 5)
         self.assertFalse(page["has_more"])
         self.assertEqual(page["exposures"][0]["deployment_id"], "d100")
+
+    def test_caches_stay_consistent_across_mutations(self):
+        self.release("libz", "1.0.0", 0)
+        self.release("libz", "1.2.0", 0)
+        self.scan("d1", [("libz", "1.0.0")], 1)
+        self.advisory("A1", severity=75, day=1)
+        self.s["day"] = 1
+        first = domain.exposures(self.s, "t1", {})["exposures"]
+        self.assertEqual(len(first), 1)
+        self.assertEqual(first[0]["opened_day"], 1)
+        first_summary = domain.summary(self.s)
+        self.assertEqual(first_summary["open_exposures"], 1)
+        self.s["day"] = 32
+        self.assertEqual(domain.summary(self.s)["risk"], 3 * 75 * 5)
+        self.scan("d1", [("libz", "1.2.0")], 33)
+        self.s["day"] = 33
+        self.assertEqual(
+            domain.exposures(self.s, "t1", {}),
+            {"exposures": [], "has_more": False})
+        self.assertEqual(domain.summary(self.s)["open_exposures"], 0)
+        self.assertEqual(domain.summary(self.s)["risk"], 0)
+        self.scan("d1", [("libz", "1.0.0")], 34)
+        self.s["day"] = 34
+        rows = domain.exposures(self.s, "t1", {})["exposures"]
+        self.assertEqual(len(rows), 1)
+        self.assertEqual((rows[0]["opened_day"], rows[0]["fix_by"]),
+                         (34, 64))
+        self.assertFalse(rows[0]["overdue"])
+        self.assertTrue(domain.exposures(self.s, "t2", {}) == {
+            "exposures": [], "has_more": False})
+        domain.apply(self.s, "exploited", "A1", {"day": 35})
+        self.s["day"] = 35
+        self.assertEqual(domain.summary(self.s)["exploited_open"], 1)
+        self.assertEqual(domain.summary(self.s)["risk"], 3 * 75 * 10)
+        domain.apply(self.s, "changes", "d1", {"day": 36, "criticality": 5})
+        self.s["day"] = 36
+        self.assertEqual(domain.summary(self.s)["risk"], 5 * 75 * 10)
+        self.assertEqual(domain.exposures(
+            self.s, "t1", {"after": ["d1/A1"]}),
+            {"exposures": [], "has_more": False})
+
+    def test_summary_result_is_a_copy(self):
+        self.release("libz", "1.0.0", 0)
+        self.scan("d1", [("libz", "1.0.0")], 0)
+        self.advisory("A1", severity=75, day=0)
+        result = domain.summary(self.s)
+        result["risk"] = 999999
+        self.assertEqual(domain.summary(self.s)["risk"], 3 * 75)
+        self.assertEqual(result["risk"], 999999)
 
     def test_exposures_overdue_and_exploited_flags(self):
         self._seed_exposures()
@@ -912,9 +962,10 @@ class DomainTests(unittest.TestCase):
         self.assertEqual(rows[0]["version"], "1.0.0")
         self.assertEqual((rows[0]["opened_day"], rows[0]["fix_by"]),
                          (1, 31))
+        after_reads = copy.deepcopy(self.s)
         empty = planner.plan(self.s, {"day": 3, "slots": 0})
         self.assertEqual(empty["upgrades"], [])
-        self.assertEqual(self.s, before)
+        self.assertEqual(self.s, after_reads)
 
     def test_summary_exploited_day_not_yet_reached(self):
         add_deployment(self.s, "d1", team_id="t1", criticality=3)
