@@ -1,0 +1,955 @@
+"""Independent adversarial API tests for Exposure Stage 1."""
+from concurrent.futures import ThreadPoolExecutor
+import http.client
+import json
+import os
+import unittest
+from urllib.parse import urlencode, urlparse
+
+
+BASE_URL = os.environ.get("BASE_URL", "http://localhost:8080").rstrip("/")
+
+
+class HTTPClient:
+    """Minimal stdlib HTTP client preserving exact status, headers, and body."""
+
+    def __init__(self, base_url=BASE_URL, timeout=10):
+        parsed = urlparse(base_url)
+        self.scheme = parsed.scheme or "http"
+        self.host = parsed.hostname or "localhost"
+        self.port = parsed.port or (443 if self.scheme == "https" else 80)
+        self.prefix = parsed.path.rstrip("/")
+        self.timeout = timeout
+
+    def raw(self, method, path, body=None, headers=None):
+        conn_cls = (
+            http.client.HTTPSConnection
+            if self.scheme == "https"
+            else http.client.HTTPConnection
+        )
+        conn = conn_cls(self.host, self.port, timeout=self.timeout)
+        req_headers = dict(headers or {})
+        if isinstance(body, (dict, list)):
+            payload = json.dumps(body).encode("utf-8")
+            req_headers.setdefault("Content-Type", "application/json")
+        elif isinstance(body, str):
+            payload = body.encode("utf-8")
+        elif isinstance(body, bytes):
+            payload = body
+        else:
+            payload = None
+        try:
+            conn.request(method, self.prefix + path, body=payload, headers=req_headers)
+            resp = conn.getresponse()
+            data = resp.read()
+            status = resp.status
+            resp_headers = dict(resp.getheaders())
+        finally:
+            conn.close()
+        parsed_body = None
+        if data:
+            try:
+                parsed_body = json.loads(data.decode("utf-8"))
+            except Exception:
+                parsed_body = data.decode("utf-8", errors="replace")
+        return status, parsed_body, data, resp_headers
+
+    def req(self, method, path, token=None, body=None, key=None, extra_headers=None):
+        headers = dict(extra_headers or {})
+        if token is not None:
+            headers["Authorization"] = f"Bearer {token}"
+        if key is not None:
+            headers["Idempotency-Key"] = key
+        return self.raw(method, path, body=body, headers=headers)
+
+
+class ExposureServiceTest(unittest.TestCase):
+    maxDiff = None
+
+    def setUp(self):
+        self.client = HTTPClient(BASE_URL)
+        self._key_seq = 0
+        self.feed = "tok-feed-init"
+        self.scanner = "tok-scan-init"
+        self.ops = "tok-ops-init"
+        self.t1 = "tok-team-1"
+        self.t2 = "tok-team-2"
+        self.reset_default()
+
+    def next_key(self, prefix="k"):
+        self._key_seq += 1
+        return f"{prefix}-{self._key_seq}"
+
+    def assertError(self, status, body, expected_status, expected_code):
+        self.assertEqual(status, expected_status, f"Unexpected response body: {body!r}")
+        self.assertIsInstance(body, dict)
+        self.assertEqual(set(body.keys()), {"error"})
+        err = body["error"]
+        self.assertIsInstance(err, dict)
+        self.assertEqual(err.get("code"), expected_code)
+        self.assertIsInstance(err.get("message"), str)
+        self.assertTrue(len(err["message"]) > 0)
+
+    def reset_default(self):
+        payload = {
+            "teams": [
+                {"team_id": "t1", "token": self.t1},
+                {"team_id": "t2", "token": self.t2},
+            ],
+            "deployments": [
+                {"deployment_id": "d1", "team_id": "t1", "criticality": 3, "windows": [0, 3]},
+                {"deployment_id": "d2", "team_id": "t1", "criticality": 2, "windows": [1, 4]},
+                {"deployment_id": "d3", "team_id": "t2", "criticality": 5, "windows": [0, 2, 5]},
+            ],
+            "feed_token": self.feed,
+            "scanner_token": self.scanner,
+            "ops_token": self.ops,
+        }
+        status, body, raw, _ = self.client.req("POST", "/_test/reset", body=payload)
+        self.assertEqual(status, 204, f"reset failed: {status} {body!r}")
+        self.assertEqual(raw, b"")
+
+    def release(self, package, ver, day, key=None, token=None):
+        return self.client.req(
+            "POST",
+            "/releases",
+            token=self.feed if token is None else token,
+            body={"package": package, "version": ver, "day": day},
+            key=self.next_key("rel") if key is None else key,
+        )
+
+    def advisory(self, aid, package, ranges, severity, likelihood, day, key=None, token=None):
+        return self.client.req(
+            "POST",
+            "/advisories",
+            token=self.feed if token is None else token,
+            body={
+                "advisory_id": aid,
+                "package": package,
+                "ranges": ranges,
+                "severity": severity,
+                "likelihood": likelihood,
+                "day": day,
+            },
+            key=self.next_key("adv") if key is None else key,
+        )
+
+    def scan(self, dep_id, day, packages, key=None, token=None):
+        return self.client.req(
+            "POST",
+            f"/deployments/{dep_id}/scans",
+            token=self.scanner if token is None else token,
+            body={"day": day, "packages": packages},
+            key=self.next_key("scn") if key is None else key,
+        )
+
+    def test_health_and_reset_validation(self):
+        status, _, _, _ = self.client.req("GET", "/health")
+        self.assertEqual(status, 200)
+
+        # Create some state, then verify invalid resets do not mutate it.
+        st, _, _, _ = self.release("libz", "1.0.0", 2)
+        self.assertEqual(st, 201)
+
+        bad_resets = [
+            "not json",
+            [],
+            {},
+            {
+                "teams": [{"team_id": "t1", "token": "a"}, {"team_id": "t1", "token": "b"}],
+                "deployments": [],
+                "feed_token": "f",
+                "scanner_token": "s",
+                "ops_token": "o",
+            },
+            {
+                "teams": [{"team_id": "t1", "token": "dup"}],
+                "deployments": [],
+                "feed_token": "dup",
+                "scanner_token": "s",
+                "ops_token": "o",
+            },
+            {
+                "teams": [],
+                "deployments": [],
+                "feed_token": "f",
+                "scanner_token": "f",
+                "ops_token": "o",
+            },
+            {
+                "teams": [{"team_id": "t1", "token": "tt"}],
+                "deployments": [
+                    {"deployment_id": "d1", "team_id": "missing", "criticality": 1, "windows": [0]}
+                ],
+                "feed_token": "f",
+                "scanner_token": "s",
+                "ops_token": "o",
+            },
+            {
+                "teams": [{"team_id": "t1", "token": "tt"}],
+                "deployments": [
+                    {"deployment_id": "d1", "team_id": "t1", "criticality": True, "windows": [0]}
+                ],
+                "feed_token": "f",
+                "scanner_token": "s",
+                "ops_token": "o",
+            },
+            {
+                "teams": [{"team_id": "t1", "token": "tt"}],
+                "deployments": [
+                    {"deployment_id": "d1", "team_id": "t1", "criticality": 3, "windows": [0, 0]}
+                ],
+                "feed_token": "f",
+                "scanner_token": "s",
+                "ops_token": "o",
+            },
+            {
+                "teams": [{"team_id": "t1", "token": "tt"}],
+                "deployments": [
+                    {"deployment_id": "d1", "team_id": "t1", "criticality": 3, "windows": [False]}
+                ],
+                "feed_token": "f",
+                "scanner_token": "s",
+                "ops_token": "o",
+            },
+            {
+                "teams": [{"team_id": "t1", "token": "tt", "extra": 1}],
+                "deployments": [],
+                "feed_token": "f",
+                "scanner_token": "s",
+                "ops_token": "o",
+            },
+            {
+                "teams": [],
+                "deployments": [],
+                "feed_token": "",
+                "scanner_token": "s",
+                "ops_token": "o",
+            },
+        ]
+        for bad in bad_resets:
+            st, body, _, _ = self.client.req("POST", "/_test/reset", body=bad)
+            self.assertError(st, body, 422, "validation_failed")
+
+        # Existing state and highest day=2 must remain intact.
+        st, body, _, _ = self.release("libz", "1.1.0", 1)
+        self.assertError(st, body, 409, "stale_time")
+        st, body, _, _ = self.client.req("GET", "/summary", token=self.ops)
+        self.assertEqual(st, 200)
+        self.assertEqual(body["day"], 2)
+
+    def test_auth_roles_and_check_precedence(self):
+        # 1. Missing/unknown token -> 401 before role/path/body/idempotency/stale_time.
+        st, body, _, _ = self.client.raw("POST", "/deployments/unknown/scans", body="{bad")
+        self.assertError(st, body, 401, "unauthenticated")
+
+        st, body, _, _ = self.client.raw(
+            "GET", "/summary", headers={"Authorization": "Basic abc"}
+        )
+        self.assertError(st, body, 401, "unauthenticated")
+
+        st, body, _, _ = self.client.req("GET", "/summary", token="no-such-token")
+        self.assertError(st, body, 401, "unauthenticated")
+
+        # 2. Role check (403) before path id, body, idempotency key.
+        st, body, _, _ = self.client.req(
+            "POST", "/deployments/no-such/scans", token=self.ops, body="{bad"
+        )
+        self.assertError(st, body, 403, "forbidden")
+
+        st, body, _, _ = self.client.req(
+            "POST", "/releases", token=self.t1, body={"bad": True}
+        )
+        self.assertError(st, body, 403, "forbidden")
+
+        st, body, _, _ = self.client.req("GET", "/summary", token=self.feed)
+        self.assertError(st, body, 403, "forbidden")
+
+        st, body, _, _ = self.client.req("GET", "/summary", token=self.t1)
+        self.assertError(st, body, 403, "forbidden")
+
+        st, body, _, _ = self.client.req("GET", "/advisories/missing", token=self.t1)
+        self.assertError(st, body, 403, "forbidden")
+
+        # 3. Path id check (404) before body and idempotency key.
+        st, body, _, _ = self.client.req(
+            "POST", "/deployments/no-such/scans", token=self.scanner, body="{bad"
+        )
+        self.assertError(st, body, 404, "not_found")
+
+        st, body, _, _ = self.client.req(
+            "POST", "/advisories/no-such/exploited", token=self.feed, body="{bad"
+        )
+        self.assertError(st, body, 404, "not_found")
+
+        st, body, _, _ = self.client.req(
+            "POST", "/deployments/no-such/changes", token=self.ops, body={"bad": 1}
+        )
+        self.assertError(st, body, 404, "not_found")
+
+        # Another team's deployment is 404 to a team, not 403.
+        st, body, _, _ = self.client.req("GET", "/deployments/d3", token=self.t1)
+        self.assertError(st, body, 404, "not_found")
+        st, body, _, _ = self.client.req("GET", "/deployments/d1", token=self.t1)
+        self.assertEqual(st, 200)
+
+        # Advance day to 10.
+        st, _, _, _ = self.release("libz", "1.0.0", 10, key="rel-day10")
+        self.assertEqual(st, 201)
+
+        # 4. Body validation (422) before stale_time (409) and state.
+        st, body, _, _ = self.client.req(
+            "POST",
+            "/releases",
+            token=self.feed,
+            body={"package": "libz", "version": "01.0.0", "day": 1},
+            key="fresh-bad-ver",
+        )
+        self.assertError(st, body, 422, "validation_failed")
+
+        # 5. Repeated idempotency key BEFORE stale_time.
+        st, _, _, _ = self.release("libz", "1.1.0", 15, key="rel-day15")
+        self.assertEqual(st, 201)
+        # Replaying day=10 key when current day=15 returns original 201!
+        st, body, _, _ = self.release("libz", "1.0.0", 10, key="rel-day10")
+        self.assertEqual(st, 201)
+        self.assertEqual(body["release"], {"package": "libz", "version": "1.0.0", "day": 10})
+        # Reusing day=10 key with different body on stale day=10 returns 409 idempotency_key_reuse, not stale_time.
+        st, body, _, _ = self.release("libz", "1.2.0", 10, key="rel-day10")
+        self.assertError(st, body, 409, "idempotency_key_reuse")
+
+        # 6. stale_time BEFORE state checks (already_released, unknown_release, unknown team).
+        st, body, _, _ = self.release("libz", "1.0.0", 14, key="stale-dup-rel")
+        self.assertError(st, body, 409, "stale_time")
+
+        st, body, _, _ = self.scan(
+            "d1", 14, [{"package": "libz", "version": "9.9.9"}], key="stale-unk-rel"
+        )
+        self.assertError(st, body, 409, "stale_time")
+
+        st, body, _, _ = self.client.req(
+            "POST",
+            "/tokens",
+            token=self.ops,
+            body={"team_id": "no-such-team", "token": "new-tok", "day": 14},
+            key="stale-unk-team",
+        )
+        self.assertError(st, body, 409, "stale_time")
+
+        # 7. Refusal with higher day MUST NOT advance highest accepted day.
+        st, body, _, _ = self.release("libz", "1.0.0", 99, key="refused-high-day")
+        self.assertError(st, body, 409, "already_released")
+        st, body, _, _ = self.release("libz", "1.2.0", 15, key="still-day15")
+        self.assertEqual(st, 201)
+
+    def test_idempotency_refusal_replay_and_token_rotation(self):
+        # Missing, empty, and >200 char Idempotency-Key -> 422.
+        for bad_key in (None, "", "x" * 201):
+            st, body, _, _ = self.client.req(
+                "POST",
+                "/releases",
+                token=self.feed,
+                body={"package": "libz", "version": "1.0.0", "day": 1},
+                key=bad_key,
+            )
+            self.assertError(st, body, 422, "validation_failed")
+
+        # 200-char key succeeds.
+        key200 = "k" * 200
+        st, _, _, _ = self.release("libz", "1.0.0", 1, key=key200)
+        self.assertEqual(st, 201)
+
+        # Same key across different callers does not collide.
+        st, _, _, _ = self.scan(
+            "d1", 2, [{"package": "libz", "version": "1.0.0"}], key=key200
+        )
+        self.assertEqual(st, 200)
+
+        # Same key on different path for same caller -> 409 idempotency_key_reuse.
+        st, body, _, _ = self.advisory(
+            "A1",
+            "libz",
+            [{"introduced": "1.0.0", "fixed": "1.1.0"}],
+            50,
+            100,
+            3,
+            key=key200,
+        )
+        self.assertError(st, body, 409, "idempotency_key_reuse")
+
+        # First response is a refusal (unknown_release); later release the version; replay still returns refusal!
+        st, body1, _, _ = self.scan(
+            "d1", 3, [{"package": "libz", "version": "2.0.0"}], key="scan-refusal"
+        )
+        self.assertError(st, body1, 409, "unknown_release")
+        st, _, _, _ = self.release("libz", "2.0.0", 4)
+        self.assertEqual(st, 201)
+        st, body2, _, _ = self.scan(
+            "d1", 3, [{"package": "libz", "version": "2.0.0"}], key="scan-refusal"
+        )
+        self.assertEqual(st, 409)
+        self.assertEqual(body2, body1)
+
+        # Rotate feed token; old token stops working; keys survive rotation; old token stays taken.
+        st, body, _, _ = self.client.req(
+            "POST",
+            "/tokens",
+            token=self.ops,
+            body={"role": "feed", "token": "tok-feed-v2", "day": 5},
+            key="rot-feed",
+        )
+        self.assertEqual(st, 200)
+        self.assertEqual(body, {"token": {"role": "feed", "day": 5}})
+
+        # Old feed token is 401.
+        st, body, _, _ = self.release("libz", "3.0.0", 5, token=self.feed)
+        self.assertError(st, body, 401, "unauthenticated")
+
+        # New feed token replays pre-rotation key200 (day=1) even though current day=5!
+        st, body, _, _ = self.release("libz", "1.0.0", 1, key=key200, token="tok-feed-v2")
+        self.assertEqual(st, 201)
+        self.assertEqual(body["release"]["version"], "1.0.0")
+
+        # Reusing retired feed token for team -> 409 token_taken.
+        st, body, _, _ = self.client.req(
+            "POST",
+            "/tokens",
+            token=self.ops,
+            body={"team_id": "t1", "token": self.feed, "day": 5},
+            key="reuse-old-tok",
+        )
+        self.assertError(st, body, 409, "token_taken")
+
+        # Invalid token bodies: both role and team_id, neither, role=ops, unknown team.
+        for bad_tok_body in (
+            {"role": "feed", "team_id": "t1", "token": "x1", "day": 5},
+            {"token": "x2", "day": 5},
+            {"role": "ops", "token": "x3", "day": 5},
+        ):
+            st, body, _, _ = self.client.req(
+                "POST", "/tokens", token=self.ops, body=bad_tok_body, key=self.next_key("bt")
+            )
+            self.assertError(st, body, 422, "validation_failed")
+
+        st, body, _, _ = self.client.req(
+            "POST",
+            "/tokens",
+            token=self.ops,
+            body={"team_id": "no-team", "token": "x4", "day": 5},
+            key="unk-team",
+        )
+        self.assertError(st, body, 404, "not_found")
+
+        # Team token rotation works and does not echo token.
+        st, body, _, _ = self.client.req(
+            "POST",
+            "/tokens",
+            token=self.ops,
+            body={"team_id": "t1", "token": "tok-t1-v2", "day": 6},
+            key="rot-t1",
+        )
+        self.assertEqual(st, 200)
+        self.assertEqual(body, {"token": {"team_id": "t1", "day": 6}})
+        st, _, _, _ = self.client.req("GET", "/deployments/d1", token=self.t1)
+        self.assertEqual(st, 401)
+        st, _, _, _ = self.client.req("GET", "/deployments/d1", token="tok-t1-v2")
+        self.assertEqual(st, 200)
+
+    def test_ranges_versions_exposures_sla_reopen_and_changes(self):
+        # Publish releases including multi-digit version ordering 1.9.0 < 1.10.0.
+        for ver in ("0.0.0", "1.0.0", "1.9.0", "1.10.0", "2.0.0", "3.0.0"):
+            st, _, _, _ = self.release("libz", ver, 0)
+            self.assertEqual(st, 201)
+        st, _, _, _ = self.release("app-a", "0.1.0", 0)
+        self.assertEqual(st, 201)
+
+        # Advisory before/after scan, testing all 4 severity tiers and half-open ranges.
+        # A-crit: sev 90 -> +7; range [1.0.0, 1.10.0)
+        st, body, _, _ = self.advisory(
+            "A-crit", "libz", [{"introduced": "1.0.0", "fixed": "1.10.0"}], 90, 500, 1
+        )
+        self.assertEqual(st, 201)
+        self.assertEqual(body["advisory"]["published_day"], 1)
+        self.assertIsNone(body["advisory"]["exploited_day"])
+
+        # A-high: sev 70 -> +30; multi-range [None, 1.0.0) and [1.9.0, 2.0.0)
+        st, _, _, _ = self.advisory(
+            "A-high",
+            "libz",
+            [
+                {"introduced": None, "fixed": "1.0.0"},
+                {"introduced": "1.9.0", "fixed": "2.0.0"},
+            ],
+            70,
+            200,
+            1,
+        )
+        self.assertEqual(st, 201)
+
+        # A-med: sev 40 -> +90; range [1.0.0, None)
+        st, _, _, _ = self.advisory(
+            "A-med", "libz", [{"introduced": "1.0.0", "fixed": None}], 40, 100, 1
+        )
+        self.assertEqual(st, 201)
+
+        # A-low: sev 39 -> +180; all versions [None, None)
+        st, _, _, _ = self.advisory(
+            "A-low", "libz", [{"introduced": None, "fixed": None}], 39, 0, 1
+        )
+        self.assertEqual(st, 201)
+
+        # Scan d1 on day 2 with unsorted packages -> response packages sorted by package name.
+        st, body, _, _ = self.scan(
+            "d1",
+            2,
+            [
+                {"package": "libz", "version": "1.0.0"},
+                {"package": "app-a", "version": "0.1.0"},
+            ],
+        )
+        self.assertEqual(st, 200)
+        self.assertEqual(
+            body["deployment"]["packages"],
+            [
+                {"package": "app-a", "version": "0.1.0"},
+                {"package": "libz", "version": "1.0.0"},
+            ],
+        )
+        self.assertEqual(body["deployment"]["last_scan_day"], 2)
+
+        # On 1.0.0: exposed to A-crit, A-med, A-low (NOT A-high because fixed=1.0.0 is exclusive).
+        st, body, _, _ = self.client.req("GET", "/exposures?deployment_id=d1", token=self.t1)
+        self.assertEqual(st, 200)
+        by_aid = {e["advisory_id"]: e for e in body["exposures"]}
+        self.assertEqual(set(by_aid.keys()), {"A-crit", "A-med", "A-low"})
+        self.assertEqual(by_aid["A-crit"]["fix_by"], 2 + 7)
+        self.assertEqual(by_aid["A-med"]["fix_by"], 2 + 90)
+        self.assertEqual(by_aid["A-low"]["fix_by"], 2 + 180)
+        self.assertFalse(by_aid["A-crit"]["overdue"])
+
+        # Upgrade d1 to 1.9.0 on day 5:
+        # A-crit, A-med, A-low STAY OPEN (opened_day=2, fix_by UNCHANGED, version=1.9.0!).
+        # A-high OPENS on day 5 (fix_by=35).
+        st, _, _, _ = self.scan("d1", 5, [{"package": "libz", "version": "1.9.0"}])
+        self.assertEqual(st, 200)
+        st, body, _, _ = self.client.req("GET", "/exposures?deployment_id=d1", token=self.ops)
+        by_aid = {e["advisory_id"]: e for e in body["exposures"]}
+        self.assertEqual(set(by_aid.keys()), {"A-crit", "A-high", "A-med", "A-low"})
+        self.assertEqual(by_aid["A-crit"]["opened_day"], 2)
+        self.assertEqual(by_aid["A-crit"]["fix_by"], 9)
+        self.assertEqual(by_aid["A-crit"]["version"], "1.9.0")
+        self.assertEqual(by_aid["A-high"]["opened_day"], 5)
+        self.assertEqual(by_aid["A-high"]["fix_by"], 35)
+
+        # Change d1 criticality to 5 on day 9 (d == fix_by for A-crit -> NOT overdue yet!).
+        st, body, _, _ = self.client.req(
+            "POST",
+            "/deployments/d1/changes",
+            token=self.ops,
+            body={"day": 9, "criticality": 5},
+            key=self.next_key("chg"),
+        )
+        self.assertEqual(st, 200)
+        self.assertEqual(body["deployment"]["criticality"], 5)
+        self.assertEqual(body["deployment"]["windows"], [0, 3])
+
+        st, body, _, _ = self.client.req("GET", "/summary", token=self.ops)
+        self.assertEqual(st, 200)
+        # day=9: none overdue (A-crit fix_by=9, overdue requires day > fix_by), none exploited.
+        # risk = 5 * (90 + 70 + 40 + 39) = 5 * 239 = 1195
+        self.assertEqual(
+            body,
+            {"day": 9, "open_exposures": 4, "overdue": 0, "exploited_open": 0, "risk": 1195},
+        )
+
+        # Flag A-crit exploited on day 10 -> now A-crit is BOTH exploited (x10) AND overdue (x5) = x50!
+        st, body, _, _ = self.client.req(
+            "POST",
+            "/advisories/A-crit/exploited",
+            token=self.feed,
+            body={"day": 10},
+            key=self.next_key("exp"),
+        )
+        self.assertEqual(st, 200)
+        self.assertEqual(body["advisory"]["exploited_day"], 10)
+        # Re-flagging -> 409 already_exploited.
+        st, body, _, _ = self.client.req(
+            "POST",
+            "/advisories/A-crit/exploited",
+            token=self.feed,
+            body={"day": 10},
+            key=self.next_key("exp2"),
+        )
+        self.assertError(st, body, 409, "already_exploited")
+
+        st, body, _, _ = self.client.req("GET", "/summary", token=self.ops)
+        # A-crit weight = 5 * 90 * 10 * 5 = 22500
+        # A-high + A-med + A-low = 5 * (70 + 40 + 39) = 745
+        self.assertEqual(
+            body,
+            {"day": 10, "open_exposures": 4, "overdue": 1, "exploited_open": 1, "risk": 23245},
+        )
+
+        # Upgrade to 1.10.0 on day 11 closes A-crit (fixed=1.10.0); downgrade back to 1.0.0 on day 12 REOPENS A-crit!
+        st, _, _, _ = self.scan("d1", 11, [{"package": "libz", "version": "1.10.0"}])
+        self.assertEqual(st, 200)
+        st, body, _, _ = self.client.req("GET", "/exposures?deployment_id=d1", token=self.ops)
+        by_aid = {e["advisory_id"]: e for e in body["exposures"]}
+        self.assertNotIn("A-crit", by_aid)
+        self.assertIn("A-high", by_aid)  # 1.10.0 is still < 2.0.0
+
+        st, _, _, _ = self.scan("d1", 12, [{"package": "libz", "version": "1.0.0"}])
+        self.assertEqual(st, 200)
+        st, body, _, _ = self.client.req("GET", "/exposures?deployment_id=d1", token=self.ops)
+        by_aid = {e["advisory_id"]: e for e in body["exposures"]}
+        self.assertIn("A-crit", by_aid)
+        self.assertEqual(by_aid["A-crit"]["opened_day"], 12)
+        self.assertEqual(by_aid["A-crit"]["fix_by"], 19)
+        self.assertTrue(by_aid["A-crit"]["exploited"])
+        self.assertFalse(by_aid["A-crit"]["overdue"])
+
+        # Empty scan clears all exposures.
+        st, _, _, _ = self.scan("d1", 13, [])
+        self.assertEqual(st, 200)
+        st, body, _, _ = self.client.req("GET", "/exposures", token=self.ops)
+        self.assertEqual(body, {"exposures": [], "has_more": False})
+
+    def test_exposures_pagination_ordering_and_visibility(self):
+        self.assertEqual(self.release("libz", "1.0.0", 0)[0], 201)
+        for aid in ("A2", "A1", "A3"):
+            st, _, _, _ = self.advisory(
+                aid, "libz", [{"introduced": None, "fixed": None}], 50, 100, 0
+            )
+            self.assertEqual(st, 201)
+        for dep in ("d3", "d1", "d2"):
+            st, _, _, _ = self.scan(dep, 0, [{"package": "libz", "version": "1.0.0"}])
+            self.assertEqual(st, 200)
+
+        # Ops sees all 9 in (deployment_id, advisory_id) order, paginated by limit=4.
+        seen = []
+        after = None
+        while True:
+            params = {"limit": 4}
+            if after is not None:
+                params["after"] = after
+            st, body, _, _ = self.client.req(
+                "GET", f"/exposures?{urlencode(params)}", token=self.ops
+            )
+            self.assertEqual(st, 200)
+            chunk = [(e["deployment_id"], e["advisory_id"]) for e in body["exposures"]]
+            seen.extend(chunk)
+            if not body["has_more"]:
+                break
+            after = f"{chunk[-1][0]}/{chunk[-1][1]}"
+        expected_all = [
+            (d, a) for d in ("d1", "d2", "d3") for a in ("A1", "A2", "A3")
+        ]
+        self.assertEqual(seen, expected_all)
+
+        # Exact-page boundary: limit=3 on 3 items for d1 -> has_more must be False.
+        st, body, _, _ = self.client.req(
+            "GET", "/exposures?deployment_id=d1&limit=3", token=self.t1
+        )
+        self.assertEqual(st, 200)
+        self.assertEqual(len(body["exposures"]), 3)
+        self.assertFalse(body["has_more"])
+
+        # Team t1 sees only d1 and d2 (6 items), and gets 404 for d3.
+        st, body, _, _ = self.client.req("GET", "/exposures", token=self.t1)
+        self.assertEqual(st, 200)
+        self.assertEqual(
+            [(e["deployment_id"], e["advisory_id"]) for e in body["exposures"]],
+            [(d, a) for d in ("d1", "d2") for a in ("A1", "A2", "A3")],
+        )
+        st, body, _, _ = self.client.req(
+            "GET", "/exposures?deployment_id=d3", token=self.t1
+        )
+        self.assertError(st, body, 404, "not_found")
+
+        # after works with non-existent cursor lexicographically.
+        st, body, _, _ = self.client.req(
+            "GET", "/exposures?after=d2/A1z", token=self.ops
+        )
+        self.assertEqual(st, 200)
+        self.assertEqual(
+            [(e["deployment_id"], e["advisory_id"]) for e in body["exposures"]],
+            [("d2", "A2"), ("d2", "A3"), ("d3", "A1"), ("d3", "A2"), ("d3", "A3")],
+        )
+
+        # Invalid query parameters -> 422.
+        for qs in (
+            "limit=0",
+            "limit=501",
+            "limit=-1",
+            "limit=abc",
+            "limit=",
+            "after=noslash",
+            "after=a/b/c",
+            "after=/A1",
+            "after=d1/",
+        ):
+            st, body, _, _ = self.client.req("GET", f"/exposures?{qs}", token=self.ops)
+            self.assertError(st, body, 422, "validation_failed")
+
+    def test_plans_rules_and_invariants(self):
+        # Packages & releases:
+        # libz: 1.0.0 (vuln A1), 1.1.0 (fixes A1), 1.2.0 (also fixes A1)
+        # unfix: 1.0.0, 2.0.0 (both vuln A-unfix, no fix exists!)
+        for pkg, vers in (("libz", ("1.0.0", "1.1.0", "1.2.0")), ("unfix", ("1.0.0", "2.0.0"))):
+            for ver in vers:
+                self.assertEqual(self.release(pkg, ver, 0)[0], 201)
+        self.assertEqual(
+            self.advisory("A1", "libz", [{"introduced": "1.0.0", "fixed": "1.1.0"}], 80, 100, 0)[0],
+            201,
+        )
+        self.assertEqual(
+            self.advisory("A-unfix", "unfix", [{"introduced": None, "fixed": None}], 95, 500, 0)[0],
+            201,
+        )
+        # d1 (windows [0, 3]) runs libz 1.0.0 and unfix 1.0.0
+        # d2 (windows [1, 4]) runs libz 1.0.0 (NOT in window on day 7 -> 7 % 7 == 0!)
+        # d3 (windows [0, 2, 5]) runs libz 1.0.0
+        for dep, pkgs in (
+            ("d1", [{"package": "libz", "version": "1.0.0"}, {"package": "unfix", "version": "1.0.0"}]),
+            ("d2", [{"package": "libz", "version": "1.0.0"}]),
+            ("d3", [{"package": "libz", "version": "1.0.0"}]),
+        ):
+            self.assertEqual(self.scan(dep, 0, pkgs)[0], 200)
+
+        # Day 7 (7 % 7 == 0): only d1 and d3 are in window; unfix has NO closing version -> exactly 2 upgrades!
+        st, body, _, _ = self.client.req(
+            "POST",
+            "/plans",
+            token=self.ops,
+            body={"day": 7, "slots": 10},
+            key=self.next_key("plan"),
+        )
+        self.assertEqual(st, 201)
+        plan = body["plan"]
+        self.assertEqual(plan["day"], 7)
+        self.assertEqual(plan["slots"], 10)
+        upgrades = plan["upgrades"]
+        self.assertEqual(len(upgrades), 2)
+        pairs = [(u["deployment_id"], u["package"]) for u in upgrades]
+        self.assertEqual(set(pairs), {("d1", "libz"), ("d3", "libz")})
+        for u in upgrades:
+            self.assertIn(u["version"], ("1.1.0", "1.2.0"))
+
+        # Asking for a second plan on day 7 -> 409 already_planned.
+        st, body, _, _ = self.client.req(
+            "POST",
+            "/plans",
+            token=self.ops,
+            body={"day": 7, "slots": 1},
+            key=self.next_key("plan-dup"),
+        )
+        self.assertError(st, body, 409, "already_planned")
+
+        # Rule 1: plan did NOT change what deployments run!
+        st, body, _, _ = self.client.req("GET", "/deployments/d1", token=self.ops)
+        self.assertEqual(st, 200)
+        self.assertEqual(
+            body["deployment"]["packages"],
+            [
+                {"package": "libz", "version": "1.0.0"},
+                {"package": "unfix", "version": "1.0.0"},
+            ],
+        )
+
+        # slots=0 on day 8 (8 % 7 == 1, d2 is in window) -> 0 upgrades, still recorded as planned.
+        st, body, _, _ = self.client.req(
+            "POST",
+            "/plans",
+            token=self.ops,
+            body={"day": 8, "slots": 0},
+            key=self.next_key("plan0"),
+        )
+        self.assertEqual(st, 201)
+        self.assertEqual(body["plan"]["upgrades"], [])
+        st, body, _, _ = self.client.req(
+            "POST",
+            "/plans",
+            token=self.ops,
+            body={"day": 8, "slots": 1},
+            key=self.next_key("plan0-dup"),
+        )
+        self.assertError(st, body, 409, "already_planned")
+
+        # slots=1 on day 14 (14 % 7 == 0, both d1 and d3 eligible) -> exactly 1 upgrade.
+        st, body, _, _ = self.client.req(
+            "POST",
+            "/plans",
+            token=self.ops,
+            body={"day": 14, "slots": 1},
+            key=self.next_key("plan1"),
+        )
+        self.assertEqual(st, 201)
+        self.assertEqual(len(body["plan"]["upgrades"]), 1)
+
+    def test_export_and_import_full_state(self):
+        self.assertEqual(self.release("libz", "1.0.0", 2, key="exp-rel-1")[0], 201)
+        self.assertEqual(self.release("libz", "1.1.0", 3, key="exp-rel-2")[0], 201)
+        self.assertEqual(
+            self.advisory(
+                "A1", "libz", [{"introduced": "1.0.0", "fixed": "1.1.0"}], 85, 300, 4, key="exp-adv-1"
+            )[0],
+            201,
+        )
+        self.assertEqual(
+            self.scan("d1", 5, [{"package": "libz", "version": "1.0.0"}], key="exp-scn-1")[0],
+            200,
+        )
+        # Record a refusal under an idempotency key to verify refusal replay survives export/import.
+        st, ref_body, _, _ = self.scan(
+            "d1", 6, [{"package": "libz", "version": "9.9.9"}], key="exp-refusal"
+        )
+        self.assertError(st, ref_body, 409, "unknown_release")
+
+        # Change deployment, rotate scanner token, flag exploited, create a plan.
+        self.assertEqual(
+            self.client.req(
+                "POST",
+                "/deployments/d1/changes",
+                token=self.ops,
+                body={"day": 6, "windows": [0, 6]},
+                key="exp-chg-1",
+            )[0],
+            200,
+        )
+        self.assertEqual(
+            self.client.req(
+                "POST",
+                "/tokens",
+                token=self.ops,
+                body={"role": "scanner", "token": "tok-scan-v2", "day": 6},
+                key="exp-tok-1",
+            )[0],
+            200,
+        )
+        self.assertEqual(
+            self.client.req(
+                "POST",
+                "/advisories/A1/exploited",
+                token=self.feed,
+                body={"day": 7},
+                key="exp-flg-1",
+            )[0],
+            200,
+        )
+        self.assertEqual(
+            self.client.req(
+                "POST",
+                "/plans",
+                token=self.ops,
+                body={"day": 7, "slots": 5},
+                key="exp-pln-1",
+            )[0],
+            201,
+        )
+
+        st, summary_before, _, _ = self.client.req("GET", "/summary", token=self.ops)
+        self.assertEqual(st, 200)
+        st, exposures_before, _, _ = self.client.req("GET", "/exposures", token=self.ops)
+        self.assertEqual(st, 200)
+
+        st, exported, _, _ = self.client.req("GET", "/_test/export")
+        self.assertEqual(st, 200)
+        self.assertIsInstance(exported, dict)
+
+        # Reset to a blank state, then test invalid imports leave state untouched.
+        self.reset_default()
+        for bad_import in ("not json", [], {}, {"unknown": 1}):
+            st, body, _, _ = self.client.req("POST", "/_test/import", body=bad_import)
+            self.assertError(st, body, 422, "validation_failed")
+        st, blank_sum, _, _ = self.client.req("GET", "/summary", token=self.ops)
+        self.assertEqual(st, 200)
+        self.assertEqual(blank_sum["day"], 0)
+
+        # Restore exported state.
+        st, _, raw, _ = self.client.req("POST", "/_test/import", body=exported)
+        self.assertEqual(st, 204)
+        self.assertEqual(raw, b"")
+
+        # Verify summary, exposures, rotated token, retired token, stale_time, plan, and cached refusal.
+        st, summary_after, _, _ = self.client.req("GET", "/summary", token=self.ops)
+        self.assertEqual(st, 200)
+        self.assertEqual(summary_after, summary_before)
+
+        st, exposures_after, _, _ = self.client.req("GET", "/exposures", token=self.ops)
+        self.assertEqual(st, 200)
+        self.assertEqual(exposures_after, exposures_before)
+
+        # Old scanner token still 401; new scanner token works and replays cached refusal!
+        st, body, _, _ = self.scan("d1", 7, [], token=self.scanner)
+        self.assertError(st, body, 401, "unauthenticated")
+        st, body, _, _ = self.scan(
+            "d1", 6, [{"package": "libz", "version": "9.9.9"}], key="exp-refusal", token="tok-scan-v2"
+        )
+        self.assertEqual(st, 409)
+        self.assertEqual(body, ref_body)
+
+        # Retired scanner token still cannot be reused.
+        st, body, _, _ = self.client.req(
+            "POST",
+            "/tokens",
+            token=self.ops,
+            body={"role": "scanner", "token": self.scanner, "day": 7},
+            key="reuse-retired",
+        )
+        self.assertError(st, body, 409, "token_taken")
+
+        # Day 7 already planned.
+        st, body, _, _ = self.client.req(
+            "POST",
+            "/plans",
+            token=self.ops,
+            body={"day": 7, "slots": 1},
+            key="post-import-plan",
+        )
+        self.assertError(st, body, 409, "already_planned")
+
+        # Stale day 6 rejected.
+        st, body, _, _ = self.release("libz", "2.0.0", 6, key="post-import-stale")
+        self.assertError(st, body, 409, "stale_time")
+
+    def test_concurrent_retries_and_writes(self):
+        # 16 concurrent identical retries with the same Idempotency-Key must all get 201 and create once.
+        def do_retry(_):
+            c = HTTPClient(BASE_URL)
+            return c.req(
+                "POST",
+                "/releases",
+                token=self.feed,
+                body={"package": "libz", "version": "1.0.0", "day": 1},
+                key="concurrent-same-key",
+            )
+
+        with ThreadPoolExecutor(max_workers=16) as pool:
+            results = list(pool.map(do_retry, range(16)))
+        for st, body, _, _ in results:
+            self.assertEqual(st, 201, f"unexpected status/body: {st} {body!r}")
+            self.assertEqual(body, {"release": {"package": "libz", "version": "1.0.0", "day": 1}})
+
+        # 20 concurrent distinct releases on the same day must all succeed with 201.
+        def do_distinct(i):
+            c = HTTPClient(BASE_URL)
+            return c.req(
+                "POST",
+                "/releases",
+                token=self.feed,
+                body={"package": "libz", "version": f"1.{i}.0", "day": 2},
+                key=f"concurrent-rel-{i}",
+            )
+
+        with ThreadPoolExecutor(max_workers=20) as pool:
+            results = list(pool.map(do_distinct, range(1, 21)))
+        for st, body, _, _ in results:
+            self.assertEqual(st, 201, f"unexpected status/body: {st} {body!r}")
+
+        # Verify all 20 releases exist via scan.
+        st, _, _, _ = self.scan("d1", 2, [{"package": "libz", "version": "1.20.0"}])
+        self.assertEqual(st, 200)
+
+
+if __name__ == "__main__":
+    unittest.main()
