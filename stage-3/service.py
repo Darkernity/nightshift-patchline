@@ -80,7 +80,7 @@ def initial(seed=None):
     return {"day": 0, "callers": callers, "active": {v: k for k, v in callers.items()},
             "used": set(callers.values()), "deployments": deployments,
             "releases": {}, "advisories": {}, "open": {}, "plans": set(),
-            "yanked": set(), "freezes": {}}
+            "yanked": set(), "freezes": {}, "requirements": {}}
 
 
 def rotate(s, body):
@@ -139,7 +139,21 @@ def legacy_shape(value):
     return value
 
 
-def replay(rows, verify=False, legacy=False):
+def compatible(expected, reply, schema):
+    """Old release receipts lacked requires. Stage 1 also omitted ecosystem."""
+    if expected == reply and schema >= 3:
+        return True
+    value = json.loads(expected)
+    if "release" in value:
+        if value["release"].get("requires"):
+            return False
+        value["release"].pop("requires", None)
+    if schema != 1 and encode(value) == reply:
+        return True
+    return encode(legacy_shape(value)) == reply
+
+
+def replay(rows, verify=False, schema=3):
     """Rebuild all projections without making responses visible during recovery."""
     s = initial()
     for index, (caller, key, action, ident, payload, status, reply) in enumerate(rows):
@@ -157,7 +171,9 @@ def replay(rows, verify=False, legacy=False):
         elif verify:
             check(index > 0 and caller in s["callers"] and permitted(action, caller.partition(":")[0]))
             check(type(key) is str and 1 <= len(key) <= 200)
-            if legacy:
+            if schema < 3 and action == "releases":
+                check("requires" not in body)
+            if schema == 1:
                 check(action not in ("yanks", "freezes") and legacy_shape(body) == body)
                 check("ecosystem" not in body and all("ecosystem" not in p for p in body.get("packages", [])))
             check(bool(ident) == (action in ("scans", "changes", "exploited")))
@@ -165,8 +181,7 @@ def replay(rows, verify=False, legacy=False):
             validate(action, body)
             actual, expected = outcome(s, action, ident, body, caller)
             check(actual == status)
-            if legacy or expected != reply:
-                check(encode(legacy_shape(json.loads(expected))) == reply)
+            check(compatible(expected, reply, schema))
         elif action == "plans":
             # Plans never install anything. Their exact responses stay in SQLite.
             s["day"] = body["day"]
@@ -179,7 +194,23 @@ def replay(rows, verify=False, legacy=False):
 COLUMNS = "caller, key, action, ident, payload, status, reply"
 READ_ALL = f"SELECT {COLUMNS} FROM events ORDER BY seq"
 INSERT = f"INSERT INTO events ({COLUMNS}) VALUES (?,?,?,?,?,?,?)"
-FORMAT = "exposure-2"
+FORMAT = "exposure-3"
+
+
+def snapshot_digest(events, floor):
+    return hashlib.sha256((str(floor) + "\n" + events).encode()).hexdigest()
+
+
+def read_day(query, floor, latest):
+    if "as_of" not in query:
+        return latest
+    values = query.pop("as_of")
+    check(len(values) == 1 and re.fullmatch(r"[0-9]+", values[0]))
+    digits = values[0].lstrip("0") or "0"
+    check(len(digits) <= len(str(latest)))
+    day = int(digits)
+    check(floor <= day <= latest)
+    return day
 
 
 class Service:
@@ -191,27 +222,45 @@ class Service:
         self.db.execute("""CREATE TABLE IF NOT EXISTS events (
             seq INTEGER PRIMARY KEY, caller TEXT, key TEXT, action TEXT, ident TEXT,
             payload TEXT, status INTEGER, reply TEXT, UNIQUE(caller, key))""")
+        self.db.execute("CREATE TABLE IF NOT EXISTS history_floor (day TEXT)")
+        row = self.db.execute("SELECT day FROM history_floor").fetchone()
+        self.floor = int(row[0]) if row else 0
         self.state = replay(self.db.execute(READ_ALL))
 
-    def replace(self, rows, state):
+    def replace(self, rows, state, floor=0):
         with self.db:
             self.db.execute("DELETE FROM events")
             self.db.executemany(INSERT, rows)
+            self.db.execute("DELETE FROM history_floor")
+            self.db.execute("INSERT INTO history_floor VALUES (?)", (str(floor),))
+        self.floor = floor
         self.state = state
         return 204, ""
 
     def export(self):
         events = encode(self.db.execute(READ_ALL).fetchall())
-        digest = hashlib.sha256(events.encode()).hexdigest()
-        return 200, '{"format":"' + FORMAT + '","sha256":"' + digest + '","events":' + events + '}'
+        digest = snapshot_digest(events, self.floor)
+        meta = {"format": FORMAT, "sha256": digest, "floor": self.floor}
+        return 200, encode(meta)[:-1] + ',"events":' + events + '}'
 
     def restore(self, doc):
         try:
-            check(type(doc) is dict and set(doc) == {"format", "events", "sha256"})
+            check(type(doc) is dict and type(doc["events"]) is list)
+            schema = {"exposure-1": 1, "exposure-2": 2, FORMAT: 3}[doc["format"]]
+            required = {"format", "events", "sha256"}
+            check(set(doc) == (required | {"floor"} if schema >= 3 else required))
             rows = doc["events"]
-            check(doc["format"] in (FORMAT, "exposure-1") and type(rows) is list)
-            check(hashlib.sha256(encode(rows).encode()).hexdigest() == doc["sha256"])
-            return self.replace(rows, replay(rows, verify=True, legacy=doc["format"] == "exposure-1"))
+            floor = doc.get("floor", 0)
+            check(type(floor) is int and floor >= 0)
+            events = encode(rows)
+            digest = (snapshot_digest(events, floor) if schema >= 3
+                      else hashlib.sha256(events.encode()).hexdigest())
+            check(digest == doc["sha256"])
+            state = replay(rows, verify=True, schema=schema)
+            if schema == 2:
+                floor = state["day"]
+            check(floor <= state["day"])
+            return self.replace(rows, state, floor)
         except (Error, ValueError, TypeError, KeyError, AttributeError, IndexError,
                 RecursionError, sqlite3.IntegrityError):
             raise Error(422, "validation_failed") from None
@@ -254,6 +303,11 @@ class Service:
             raise Error(403, "forbidden")
         check_path(s, action, ident, team or None)
         if method == "GET":
+            query = parse_qs(url.query, keep_blank_values=True)
+            if action in ("deployment", "summary", "exposures"):
+                day = read_day(query, self.floor, s["day"])
+                if day != s["day"]:
+                    s = domain.at(s, day)
             if action == "advisory":
                 result = {"advisory": s["advisories"][ident]}
             elif action == "deployment":
@@ -261,7 +315,7 @@ class Service:
             elif action == "summary":
                 result = domain.summary(s)
             else:
-                result = domain.exposures(s, team or None, parse_qs(url.query, keep_blank_values=True))
+                result = domain.exposures(s, team or None, query)
             return 200, encode(result)
 
         body = decode(raw)
