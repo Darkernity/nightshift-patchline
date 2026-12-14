@@ -1261,6 +1261,52 @@ class DomainTests(unittest.TestCase):
         self.assertEqual((caught.exception.status, caught.exception.code),
                          (404, "not_found"))
 
+    def test_exposure_filters_helper_and_precedence(self):
+        self.assertEqual(domain.exposure_filters(None),
+                         (None, None, 100, None))
+        self.assertEqual(domain.exposure_filters({}),
+                         (None, None, 100, None))
+        self.assertEqual(domain.exposure_filters({
+            "deployment_id": ["d1"], "ecosystem": ["wren"],
+            "limit": ["050"], "after": ["d1/A1"],
+        }), ("d1", "wren", 50, ("d1", "A1")))
+        self.assertEqual(domain.exposure_filters({
+            "limit": ["000500"]})[2], 500)
+        for query in (
+            None, {"limit": ["0"]}, {"limit": ["501"]},
+            {"limit": ["abc"]}, {"limit": [""]}, {"limit": ["9" * 5000]},
+            {"after": ["d1"]}, {"after": ["d1/"]}, {"after": [""]},
+            {"deployment_id": ["bad id"]}, {"ecosystem": ["rust"]},
+            {"unknown": ["1"]}, {"limit": ["1", "2"]},
+        ):
+            if query is None:
+                continue
+            with self.assertRaises(Error, msg=repr(query)) as caught:
+                domain.exposure_filters(query)
+            self.assertEqual((caught.exception.status, caught.exception.code),
+                             (422, "validation_failed"))
+        with self.assertRaises(Error) as caught:
+            domain.exposure_filters({"limit": ["0"], "after": ["bad"]})
+        self.assertIn("limit", str(caught.exception))
+        with self.assertRaises(Error) as caught:
+            domain.exposure_filters({"limit": ["1"], "after": ["bad"]})
+        self.assertIn("after", str(caught.exception))
+        with self.assertRaises(Error) as caught:
+            domain.exposure_filters([])
+        self.assertEqual((caught.exception.status, caught.exception.code),
+                         (422, "validation_failed"))
+        self._seed_exposures()
+        from unittest import mock
+        original = domain.exposure_filters
+        calls = []
+        def counted(query):
+            calls.append(query)
+            return original(query)
+        with mock.patch("domain.exposure_filters", side_effect=counted):
+            result = domain.exposures(self.s, None, {"limit": ["2"]})
+        self.assertEqual(calls, [{"limit": ["2"]}])
+        self.assertEqual(len(result["exposures"]), 2)
+
     def test_exposures_query_validation(self):
         self._seed_exposures()
         for query in (

@@ -413,7 +413,7 @@ def _query_value(query, key):
     return value
 
 
-def exposures(s, team, query):
+def exposure_filters(query):
     if query is None:
         query = {}
     if not isinstance(query, dict):
@@ -453,6 +453,13 @@ def exposures(s, team, query):
         if len(parts) != 2 or not valid_id(parts[0]) or not valid_id(parts[1]):
             raise Error(422, "validation_failed", "invalid after cursor")
         after_key = (parts[0], parts[1])
+
+    return deployment_filter, ecosystem_filter, limit, after_key
+
+
+def exposures(s, team, query):
+    deployment_filter, ecosystem_filter, limit, after_key = exposure_filters(
+        query)
 
     if deployment_filter is not None:
         record = s["deployments"].get(deployment_filter)
