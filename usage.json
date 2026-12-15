@@ -1,0 +1,15 @@
+{
+  "workspace": "/srv/band-test/df2",
+  "sessions": 1,
+  "models": {
+    "gpt-6.3-astra": {
+      "input": 354344,
+      "cache_write": 0,
+      "cache_read": 41276129,
+      "output": 88892,
+      "first": "2026-12-14T17:17:15.417Z",
+      "last": "2026-12-14T18:03:26.005Z",
+      "sessions": 1
+    }
+  }
+}
